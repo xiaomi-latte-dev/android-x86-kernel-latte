@@ -1,0 +1,91 @@
+diff --git a/drivers/power/supply/bq27xxx_battery_i2c.c b/drivers/power/supply/bq27xxx_battery_i2c.c
+index ba0d22d..5084433 100644
+--- a/drivers/power/supply/bq27xxx_battery_i2c.c
++++ b/drivers/power/supply/bq27xxx_battery_i2c.c
+@@ -160,7 +160,16 @@ static int bq27xxx_battery_i2c_probe(struct i2c_client *client)
+ 	if (ret)
+ 		return ret;
+ 
+-	name = devm_kasprintf(&client->dev, GFP_KERNEL, "%s-%ld", id->name, num);
++	/*
++	 * Xiaomi Mi Pad 2: keep the power supply name stable across boot
++	 * modes.  A non-Windows OSID boot matches through the ACPI HID
++	 * alias, but the name must stay "bq27520-N" so the LED trigger
++	 * ("bq27520-0-charging-orange-full-green") and userspace see the
++	 * same name regardless of how the client was enumerated.
++	 */
++	name = devm_kasprintf(&client->dev, GFP_KERNEL, "%s-%ld",
++			      strcmp(id->name, "TXN27520") ? id->name : "bq27520",
++			      num);
+ 	if (!name)
+ 		return -ENOMEM;
+ 
+@@ -219,6 +228,13 @@ static const struct i2c_device_id bq27xxx_i2c_id_table[] = {
+ 	{ "bq27500", BQ2750X },
+ 	{ "bq27510", BQ2751X },
+ 	{ "bq27520", BQ2752X },
++	/*
++	 * Xiaomi Mi Pad 2: a non-Windows OSID boot exposes the bq27520 fuel
++	 * gauge through ACPI under this HID.  The i2c core copies the HID
++	 * into client->name, so an id_table entry is enough for both
++	 * matching and the driver_data lookup in probe().
++	 */
++	{ "TXN27520", BQ2752X },
+ 	{ "bq27500-1", BQ27500 },
+ 	{ "bq27510g1", BQ27510G1 },
+ 	{ "bq27510g2", BQ27510G2 },
+diff --git a/drivers/power/supply/bq25890_charger.c b/drivers/power/supply/bq25890_charger.c
+index 03fa11a1c..bfed03992 100644
+--- a/drivers/power/supply/bq25890_charger.c
++++ b/drivers/power/supply/bq25890_charger.c
+@@ -130,6 +130,8 @@ struct bq25890_device {
+ 	enum bq25890_chip_version chip_version;
+ 	struct bq25890_init_data init_data;
+ 	struct bq25890_state state;
++	/* jiffies of last reported FULL; used to suppress recharge bounce */
++	unsigned long last_full_jiffies;
+ 
+ 	struct mutex lock; /* protect state data */
+ };
+@@ -497,17 +499,34 @@ static int bq25890_power_supply_get_property(struct power_supply *psy,
+ 
+ 	switch (psp) {
+ 	case POWER_SUPPLY_PROP_STATUS:
+-		if (!state.online || state.hiz)
++		if (!state.online || state.hiz) {
+ 			val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
+-		else if (state.chrg_status == STATUS_NOT_CHARGING)
++			bq->last_full_jiffies = 0;
++		} else if (state.chrg_status == STATUS_NOT_CHARGING) {
+ 			val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
+-		else if (state.chrg_status == STATUS_PRE_CHARGING ||
+-			 state.chrg_status == STATUS_FAST_CHARGING)
+-			val->intval = POWER_SUPPLY_STATUS_CHARGING;
+-		else if (state.chrg_status == STATUS_TERMINATION_DONE)
++		} else if (state.chrg_status == STATUS_TERMINATION_DONE) {
+ 			val->intval = POWER_SUPPLY_STATUS_FULL;
+-		else
++			bq->last_full_jiffies = jiffies;
++		} else if (state.chrg_status == STATUS_PRE_CHARGING ||
++			   state.chrg_status == STATUS_FAST_CHARGING) {
++			/*
++			 * Suppression of charge termination/recharge state jitter:
++			 * when fully charged with the charger connected, the chip will
++			 * periodically briefly re-enter fast-charging (recharge burst).
++			 * Reporting that short CHARGING edge to userspace triggers
++			 * spurious "charger connected" events (charging sound storms,
++			 * LED flapping). Keep reporting FULL for a grace period after
++			 * the last termination; real recharges (after a real
++			 * disconnect, which resets last_full_jiffies) are unaffected.
++			 */
++			if (bq->last_full_jiffies &&
++			    time_before(jiffies, bq->last_full_jiffies + HZ * 60))
++				val->intval = POWER_SUPPLY_STATUS_FULL;
++			else
++				val->intval = POWER_SUPPLY_STATUS_CHARGING;
++		} else {
+ 			val->intval = POWER_SUPPLY_STATUS_UNKNOWN;
++		}
+ 
+ 		break;
+ 

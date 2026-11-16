@@ -1,0 +1,44 @@
+diff --git a/drivers/gpio/gpiolib-acpi.c b/drivers/gpio/gpiolib-acpi.c
+index 4d4757e..278e979 100644
+--- a/drivers/gpio/gpiolib-acpi.c
++++ b/drivers/gpio/gpiolib-acpi.c
+@@ -1080,8 +1080,24 @@ int acpi_dev_gpio_irq_wake_get_by(struct acpi_device *adev, const char *name, in
+ 		desc = acpi_get_gpiod_by_index(adev, name, i, &info);
+ 
+ 		/* Ignore -EPROBE_DEFER, it only matters if idx matches */
+-		if (IS_ERR(desc) && PTR_ERR(desc) != -EPROBE_DEFER)
+-			return PTR_ERR(desc);
++		if (IS_ERR(desc)) {
++			/*
++			 * Broken firmwares pad the _CRS of I2C HID devices with a
++			 * dummy GpioInt() whose pin number (0xFFFF) is outside the
++			 * range of the referenced controller.  On the Xiaomi Mi Pad 2
++			 * the TCS0/TCSC devices always carry that padding and TCS3
++			 * returns a padded template whenever the bootloader is not
++			 * flagged as Windows.  The failed lookup used to abort the whole
++			 * walk, so the real interrupt GpioInt() placed behind the
++			 * dummy one was never reached and the device ended up with
++			 * no IRQ at all.  Skip the offending entry instead and
++			 * keep scanning.
++			 */
++			if (PTR_ERR(desc) == -EINVAL)
++				continue;
++			if (PTR_ERR(desc) != -EPROBE_DEFER)
++				return PTR_ERR(desc);
++		}
+ 
+ 		if (info.gpioint && idx++ == index) {
+ 			unsigned long lflags = GPIO_LOOKUP_FLAGS_DEFAULT;
+diff --git a/drivers/hid/i2c-hid/i2c-hid-core.c b/drivers/hid/i2c-hid/i2c-hid-core.c
+index 0a3507804..31dc5eea2 100644
+--- a/drivers/hid/i2c-hid/i2c-hid-core.c
++++ b/drivers/hid/i2c-hid/i2c-hid-core.c
+@@ -139,6 +139,8 @@ static const struct i2c_hid_quirks {
+ 	{ USB_VENDOR_ID_ELAN, HID_ANY_ID,
+ 		 I2C_HID_QUIRK_NO_WAKEUP_AFTER_RESET |
+ 		 I2C_HID_QUIRK_BOGUS_IRQ },
++	/* Xiaomi Mi Pad 2 touchscreen */
++	{ 0x2808, 0x509c, I2C_HID_QUIRK_BAD_INPUT_SIZE },
+ 	{ 0, 0 }
+ };
+ 

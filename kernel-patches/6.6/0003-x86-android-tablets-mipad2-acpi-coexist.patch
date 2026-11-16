@@ -1,0 +1,280 @@
+diff --git a/drivers/platform/x86/x86-android-tablets/core.c b/drivers/platform/x86/x86-android-tablets/core.c
+index 63a348a..37e21a6 100644
+--- a/drivers/platform/x86/x86-android-tablets/core.c
++++ b/drivers/platform/x86/x86-android-tablets/core.c
+@@ -139,6 +139,7 @@ static __init int x86_instantiate_i2c_client(const struct x86_dev_info *dev_info
+ 	struct i2c_adapter *adap;
+ 	acpi_handle handle;
+ 	acpi_status status;
++	int ret;
+ 
+ 	board_info.irq = x86_acpi_irq_helper_get(&client_info->irq_data);
+ 	if (board_info.irq < 0)
+@@ -158,9 +159,26 @@ static __init int x86_instantiate_i2c_client(const struct x86_dev_info *dev_info
+ 
+ 	i2c_clients[idx] = i2c_new_client_device(adap, &board_info);
+ 	put_device(&adap->dev);
+-	if (IS_ERR(i2c_clients[idx]))
+-		return dev_err_probe(&adap->dev, PTR_ERR(i2c_clients[idx]),
+-				      "creating I2C-client %d\n", idx);
++	if (IS_ERR(i2c_clients[idx])) {
++		ret = PTR_ERR(i2c_clients[idx]);
++		/*
++		 * On the Xiaomi Mi Pad 2 a non-Windows OSID boot (GMIN or legacy
++		 * Android) enumerates some of the DMI board-info devices through
++		 * ACPI, and their I2C address is already taken when we get here.
++		 * Treat -EBUSY as "ACPI already provides this device": leave the
++		 * slot NULL (i2c_unregister_device() ignores NULL entries) so the
++		 * rest of the board setup still runs and the ACPI device wins.
++		 */
++		if (ret == -EBUSY) {
++			dev_info(&adap->dev,
++				 "I2C-client %d address %#x in use, assuming ACPI provides it\n",
++				 idx, board_info.addr);
++			i2c_clients[idx] = NULL;
++			return 0;
++		}
++		return dev_err_probe(&adap->dev, ret,
++				     "creating I2C-client %d\n", idx);
++	}
+ 
+ 	return 0;
+ }
+@@ -305,7 +323,7 @@ static __init int x86_android_tablet_probe(struct platform_device *pdev)
+ 		gpiod_add_lookup_table(gpiod_lookup_tables[i]);
+ 
+ 	if (dev_info->init) {
+-		ret = dev_info->init();
++		ret = dev_info->init(&pdev->dev);
+ 		if (ret < 0) {
+ 			x86_android_tablet_remove(pdev);
+ 			return ret;
+diff --git a/drivers/platform/x86/x86-android-tablets/lenovo.c b/drivers/platform/x86/x86-android-tablets/lenovo.c
+index 26a4ef6..838585a 100644
+--- a/drivers/platform/x86/x86-android-tablets/lenovo.c
++++ b/drivers/platform/x86/x86-android-tablets/lenovo.c
+@@ -205,7 +205,7 @@ static struct gpiod_lookup_table * const lenovo_yb1_x90_gpios[] = {
+ 	NULL
+ };
+ 
+-static int __init lenovo_yb1_x90_init(void)
++static int __init lenovo_yb1_x90_init(struct device *dev)
+ {
+ 	/* Enable the regulators used by the touchscreens */
+ 
+@@ -386,7 +386,7 @@ static struct gpiod_lookup_table * const lenovo_yoga_tab2_830_1050_gpios[] = {
+ 	NULL
+ };
+ 
+-static int __init lenovo_yoga_tab2_830_1050_init(void);
++static int __init lenovo_yoga_tab2_830_1050_init(struct device *dev);
+ static void lenovo_yoga_tab2_830_1050_exit(void);
+ 
+ const struct x86_dev_info lenovo_yoga_tab2_830_1050_info __initconst = {
+@@ -507,7 +507,7 @@ static int lenovo_yoga_tab2_830_1050_power_off(struct sys_off_data *data)
+ 	return NOTIFY_DONE;
+ }
+ 
+-static int __init lenovo_yoga_tab2_830_1050_init(void)
++static int __init lenovo_yoga_tab2_830_1050_init(struct device *dev)
+ {
+ 	int ret;
+ 
+@@ -653,7 +653,7 @@ static const struct x86_i2c_client_info lenovo_yt3_i2c_clients[] __initconst = {
+ 	}
+ };
+ 
+-static int __init lenovo_yt3_init(void)
++static int __init lenovo_yt3_init(struct device *dev)
+ {
+ 	struct gpio_desc *gpiod;
+ 	int ret;
+diff --git a/drivers/platform/x86/x86-android-tablets/x86-android-tablets.h b/drivers/platform/x86/x86-android-tablets/x86-android-tablets.h
+index e46e112..adf34fe 100644
+--- a/drivers/platform/x86/x86-android-tablets/x86-android-tablets.h
++++ b/drivers/platform/x86/x86-android-tablets/x86-android-tablets.h
+@@ -78,7 +78,7 @@ struct x86_dev_info {
+ 	int pdev_count;
+ 	int serdev_count;
+ 	int gpio_button_count;
+-	int (*init)(void);
++	int (*init)(struct device *dev);
+ 	void (*exit)(void);
+ };
+ 
+diff --git a/drivers/platform/x86/x86-android-tablets/other.c b/drivers/platform/x86/x86-android-tablets/other.c
+index fe5f68f..1313db1 100644
+--- a/drivers/platform/x86/x86-android-tablets/other.c
++++ b/drivers/platform/x86/x86-android-tablets/other.c
+@@ -11,6 +11,7 @@
+ #include <linux/acpi.h>
+ #include <linux/gpio/machine.h>
+ #include <linux/input.h>
++#include <linux/leds.h>
+ #include <linux/platform_device.h>
+ 
+ #include "shared-psy-info.h"
+@@ -178,7 +179,7 @@ static const struct x86_i2c_client_info chuwi_hi8_i2c_clients[] __initconst = {
+ 	},
+ };
+ 
+-static int __init chuwi_hi8_init(void)
++static int __init chuwi_hi8_init(struct device *dev)
+ {
+ 	/*
+ 	 * Avoid the acpi_unregister_gsi() call in x86_acpi_irq_helper_get()
+@@ -239,7 +240,7 @@ const struct x86_dev_info cyberbook_t116_info __initconst = {
+ #define CZC_EC_EXTRA_PORT	0x68
+ #define CZC_EC_ANDROID_KEYS	0x63
+ 
+-static int __init czc_p10t_init(void)
++static int __init czc_p10t_init(struct device *dev)
+ {
+ 	/*
+ 	 * The device boots up in "Windows 7" mode, when the home button sends a
+@@ -592,6 +593,129 @@ const struct x86_dev_info whitelabel_tm800a550l_info __initconst = {
+ 	.gpiod_lookup_tables = whitelabel_tm800a550l_gpios,
+ };
+ 
++/*
++ * The firmware node for ktd2026 on the Xiaomi Mi Pad 2. It is composed of an
++ * RGB LED node with three subnodes for each color (B/G/R). The RGB LED node is
++ * named "multi-led" to align with the name used in devicetree.
++ */
++
++/* Main firmware node for ktd2026 */
++static const struct software_node ktd2026_node = {
++	.name = "ktd2026",
++};
++
++static const struct property_entry ktd2026_rgb_led_props[] = {
++	PROPERTY_ENTRY_U32("reg", 0),
++	PROPERTY_ENTRY_U32("color", LED_COLOR_ID_RGB),
++	PROPERTY_ENTRY_STRING("label", "mipad2:rgb:indicator"),
++	PROPERTY_ENTRY_STRING("linux,default-trigger", "bq27520-0-charging-orange-full-green"),
++	{ }
++};
++
++static const struct software_node ktd2026_rgb_led_node = {
++	.name = "multi-led",
++	.properties = ktd2026_rgb_led_props,
++	.parent = &ktd2026_node,
++};
++
++static const struct property_entry ktd2026_blue_led_props[] = {
++	PROPERTY_ENTRY_U32("reg", 0),
++	PROPERTY_ENTRY_U32("color", LED_COLOR_ID_BLUE),
++	{ }
++};
++
++static const struct software_node ktd2026_blue_led_node = {
++	.properties = ktd2026_blue_led_props,
++	.parent = &ktd2026_rgb_led_node,
++};
++
++static const struct property_entry ktd2026_green_led_props[] = {
++	PROPERTY_ENTRY_U32("reg", 1),
++	PROPERTY_ENTRY_U32("color", LED_COLOR_ID_GREEN),
++	{ }
++};
++
++static const struct software_node ktd2026_green_led_node = {
++	.properties = ktd2026_green_led_props,
++	.parent = &ktd2026_rgb_led_node,
++};
++
++static const struct property_entry ktd2026_red_led_props[] = {
++	PROPERTY_ENTRY_U32("reg", 2),
++	PROPERTY_ENTRY_U32("color", LED_COLOR_ID_RED),
++	{ }
++};
++
++static const struct software_node ktd2026_red_led_node = {
++	.properties = ktd2026_red_led_props,
++	.parent = &ktd2026_rgb_led_node,
++};
++
++static const struct software_node *ktd2026_node_group[] = {
++	&ktd2026_node,
++	&ktd2026_rgb_led_node,
++	&ktd2026_red_led_node,
++	&ktd2026_green_led_node,
++	&ktd2026_blue_led_node,
++	NULL
++};
++
++static int xiaomi_mipad2_match_i2c_name(struct device *dev, const void *data)
++{
++	if (!strstr(dev_name(dev), data))
++		return 0;
++
++	return to_acpi_device(dev->parent) != NULL;
++}
++
++/*
++ * A non-Windows OSID boot (GMIN or legacy Android) exposes the bq27520
++ * fuel gauge (HID TXN27520) and the KTD2026 LED controller (HID KTD20260)
++ * through ACPI instead of hiding them.  When the ACPI enumeration wins
++ * the race for the I2C address, attach the same software nodes the
++ * board-info path would have used to the ACPI client and reprobe it:
++ * the LED and power-supply drivers register before this initcall and
++ * would otherwise stay probed without these properties.
++ */
++static void xiaomi_mipad2_attach_acpi_swnode(const char *i2c_name_sub,
++					     const struct software_node *node)
++{
++	struct device *client_dev;
++	int ret;
++
++	client_dev = bus_find_device(&i2c_bus_type, NULL, i2c_name_sub,
++				     xiaomi_mipad2_match_i2c_name);
++	if (!client_dev)
++		return;
++
++	ret = device_add_software_node(client_dev, node);
++	if (ret) {
++		pr_warn("failed to add %s software node to %s: %d\n",
++			 i2c_name_sub, dev_name(client_dev), ret);
++	} else {
++		pr_info("attached %s software node to %s\n",
++			 i2c_name_sub, dev_name(client_dev));
++		device_reprobe(client_dev);
++	}
++	put_device(client_dev);
++}
++
++static int __init xiaomi_mipad2_init(struct device *dev)
++{
++	int ret;
++
++	ret = software_node_register_node_group(ktd2026_node_group);
++	if (ret)
++		return dev_err_probe(dev, ret, "registering node_group\n");
++
++	xiaomi_mipad2_attach_acpi_swnode("TXN27520", &fg_bq25890_supply_node);
++
++	return 0;
++}
++static void xiaomi_mipad2_exit(void)
++{
++	software_node_unregister_node_group(ktd2026_node_group);
++}
+ /*
+  * If the EFI bootloader is not Xiaomi's own signed Android loader, then the
+  * Xiaomi Mi Pad 2 X86 tablet sets OSID in the DSDT to 1 (Windows), causing
+@@ -615,12 +739,14 @@ static const struct x86_i2c_client_info xiaomi_mipad2_i2c_clients[] __initconst
+ 			.type = "ktd2026",
+ 			.addr = 0x30,
+ 			.dev_name = "ktd2026",
++			.swnode = &ktd2026_node,
+ 		},
+ 		.adapter_path = "\\_SB_.PCI0.I2C3",
+-	},
+ };
+ 
+ const struct x86_dev_info xiaomi_mipad2_info __initconst = {
+ 	.i2c_client_info = xiaomi_mipad2_i2c_clients,
+ 	.i2c_client_count = ARRAY_SIZE(xiaomi_mipad2_i2c_clients),
++	.init = xiaomi_mipad2_init,
++	.exit = xiaomi_mipad2_exit,
+ };

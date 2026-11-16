@@ -1,0 +1,102 @@
+diff --git a/drivers/platform/x86/x86-android-tablets/core.c b/drivers/platform/x86/x86-android-tablets/core.c
+index ef572b9..8764687 100644
+--- a/drivers/platform/x86/x86-android-tablets/core.c
++++ b/drivers/platform/x86/x86-android-tablets/core.c
+@@ -163,6 +163,7 @@ static __init int x86_instantiate_i2c_client(const struct x86_dev_info *dev_info
+ 	struct i2c_adapter *adap;
+ 	acpi_handle handle;
+ 	acpi_status status;
++	int ret;
+ 
+ 	board_info.irq = x86_acpi_irq_helper_get(&client_info->irq_data);
+ 	if (board_info.irq < 0)
+@@ -182,9 +183,26 @@ static __init int x86_instantiate_i2c_client(const struct x86_dev_info *dev_info
+ 
+ 	i2c_clients[idx] = i2c_new_client_device(adap, &board_info);
+ 	put_device(&adap->dev);
+-	if (IS_ERR(i2c_clients[idx]))
+-		return dev_err_probe(&adap->dev, PTR_ERR(i2c_clients[idx]),
+-				      "creating I2C-client %d\n", idx);
++	if (IS_ERR(i2c_clients[idx])) {
++		ret = PTR_ERR(i2c_clients[idx]);
++		/*
++		 * On the Xiaomi Mi Pad 2 a non-Windows OSID boot (GMIN or legacy
++		 * Android) enumerates some of the DMI board-info devices through
++		 * ACPI, and their I2C address is already taken when we get here.
++		 * Treat -EBUSY as "ACPI already provides this device": leave the
++		 * slot NULL (i2c_unregister_device() ignores NULL entries) so the
++		 * rest of the board setup still runs and the ACPI device wins.
++		 */
++		if (ret == -EBUSY) {
++			dev_info(&adap->dev,
++				 "I2C-client %d address %#x in use, assuming ACPI provides it\n",
++				 idx, board_info.addr);
++			i2c_clients[idx] = NULL;
++			return 0;
++		}
++		return dev_err_probe(&adap->dev, ret,
++				     "creating I2C-client %d\n", idx);
++	}
+ 
+ 	return 0;
+ }
+diff --git a/drivers/platform/x86/x86-android-tablets/other.c b/drivers/platform/x86/x86-android-tablets/other.c
+index 7db8aa5..d6977ec 100644
+--- a/drivers/platform/x86/x86-android-tablets/other.c
++++ b/drivers/platform/x86/x86-android-tablets/other.c
+@@ -687,6 +687,46 @@ static int xiaomi_mipad2_brightness_set(struct led_classdev *led_cdev,
+ 	return pwm_apply_might_sleep(xiaomi_mipad2_led_pwm, &state);
+ }
+ 
++static int xiaomi_mipad2_match_i2c_name(struct device *dev, const void *data)
++{
++	if (!strstr(dev_name(dev), data))
++		return 0;
++
++	return to_acpi_device(dev->parent) != NULL;
++}
++
++/*
++ * A non-Windows OSID boot (GMIN or legacy Android) exposes the bq27520
++ * fuel gauge (HID TXN27520) and the KTD2026 LED controller (HID KTD20260)
++ * through ACPI instead of hiding them.  When the ACPI enumeration wins
++ * the race for the I2C address, attach the same software nodes the
++ * board-info path would have used to the ACPI client and reprobe it:
++ * the LED and power-supply drivers register before this initcall and
++ * would otherwise stay probed without these properties.
++ */
++static void xiaomi_mipad2_attach_acpi_swnode(const char *i2c_name_sub,
++					     const struct software_node *node)
++{
++	struct device *client_dev;
++	int ret;
++
++	client_dev = bus_find_device(&i2c_bus_type, NULL, i2c_name_sub,
++				     xiaomi_mipad2_match_i2c_name);
++	if (!client_dev)
++		return;
++
++	ret = device_add_software_node(client_dev, node);
++	if (ret) {
++		pr_warn("failed to add %s software node to %s: %d\n",
++			 i2c_name_sub, dev_name(client_dev), ret);
++	} else {
++		pr_info("attached %s software node to %s\n",
++			 i2c_name_sub, dev_name(client_dev));
++		device_reprobe(client_dev);
++	}
++	put_device(client_dev);
++}
++
+ static int __init xiaomi_mipad2_init(struct device *dev)
+ {
+ 	struct led_classdev *led_cdev;
+@@ -711,6 +751,8 @@ static int __init xiaomi_mipad2_init(struct device *dev)
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "registering LED\n");
+ 
++	xiaomi_mipad2_attach_acpi_swnode("TXN27520", &fg_bq25890_supply_node);
++
+ 	return software_node_register_node_group(ktd2026_node_group);
+ }
+ 

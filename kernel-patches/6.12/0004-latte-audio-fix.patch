@@ -1,5 +1,5 @@
 diff --git a/drivers/platform/x86/x86-android-tablets/other.c b/drivers/platform/x86/x86-android-tablets/other.c
-index 165386ea3..7edf4d2c5 100644
+index d6977ec..9662189 100644
 --- a/drivers/platform/x86/x86-android-tablets/other.c
 +++ b/drivers/platform/x86/x86-android-tablets/other.c
 @@ -10,6 +10,7 @@
@@ -10,8 +10,8 @@ index 165386ea3..7edf4d2c5 100644
  #include <linux/input.h>
  #include <linux/leds.h>
  #include <linux/platform_device.h>
-@@ -722,8 +723,51 @@ static void __init xiaomi_mipad2_init_touch_led(struct device *dev)
- 		dev_warn(dev, "registering LED: %d\n", ret);
+@@ -687,6 +688,31 @@ static int xiaomi_mipad2_brightness_set(struct led_classdev *led_cdev,
+ 	return pwm_apply_might_sleep(xiaomi_mipad2_led_pwm, &state);
  }
  
 +/*
@@ -39,6 +39,13 @@ index 165386ea3..7edf4d2c5 100644
 +	return 1;
 +}
 +
+ static int xiaomi_mipad2_match_i2c_name(struct device *dev, const void *data)
+ {
+ 	if (!strstr(dev_name(dev), data))
+@@ -727,8 +753,41 @@ static void xiaomi_mipad2_attach_acpi_swnode(const char *i2c_name_sub,
+ 	put_device(client_dev);
+ }
+ 
 +/*
 + * The RT5659 swnode can only be attached as secondary fwnode, but
 + * gpiod_get_index() only passes the primary fwnode to the gpio lookup, so
@@ -55,21 +62,43 @@ index 165386ea3..7edf4d2c5 100644
 +	},
 +};
 +
++/*
++ * A GMIN boot exposes RTK1, the *first* 10EC5659 ACPI device in the
++ * namespace, so the codec client is named "i2c-10EC5659:00" instead of
++ * ":01" (the Windows boot exposes RTK3, the second one).  Register the
++ * same lookups under both names; the unused table is ignored.
++ */
++static struct gpiod_lookup_table xiaomi_mipad2_codec_rt5659_gpios_gmin = {
++	.dev_id = "i2c-10EC5659:00",
++	.table = {
++		GPIO_LOOKUP("INT33FF:00", 593 - 512, "ldo1-en", GPIO_ACTIVE_HIGH),
++		GPIO_LOOKUP("INT33FF:01", 656 - 610, "reset", GPIO_ACTIVE_HIGH),
++		{ }
++	},
++};
++
  static int __init xiaomi_mipad2_init(struct device *dev)
  {
 +	struct device *client_dev;
 +	struct i2c_client *client;
+ 	struct led_classdev *led_cdev;
  	int ret;
  
- 	xiaomi_mipad2_init_touch_led(dev);
-@@ -732,11 +776,30 @@ static int __init xiaomi_mipad2_init(struct device *dev)
+@@ -751,13 +810,36 @@ static int __init xiaomi_mipad2_init(struct device *dev)
  	if (ret)
- 		return dev_err_probe(dev, ret, "registering node_group\n");
+ 		return dev_err_probe(dev, ret, "registering LED\n");
  
++	ret = software_node_register_node_group(ktd2026_node_group);
++	if (ret)
++		return ret;
++
 +	ret = software_node_register(&rt5659_swnode);
 +	if (ret)
 +		goto err_unregister_ktd2026;
 +
+ 	xiaomi_mipad2_attach_acpi_swnode("TXN27520", &fg_bq25890_supply_node);
+ 
+-	return software_node_register_node_group(ktd2026_node_group);
 +	client_dev = bus_find_device(&i2c_bus_type, NULL, NULL, match_rt5659_client);
 +	if (!client_dev) {
 +		dev_warn(dev, "RT5659 I2C client not found\n");
@@ -80,7 +109,7 @@ index 165386ea3..7edf4d2c5 100644
 +	set_secondary_fwnode(&client->dev, software_node_fwnode(&rt5659_swnode));
 +	put_device(client_dev);
 +
- 	return 0;
++	return 0;
 +
 +err_unregister_ktd2026:
 +	software_node_unregister_node_group(ktd2026_node_group);
@@ -93,14 +122,22 @@ index 165386ea3..7edf4d2c5 100644
  	software_node_unregister_node_group(ktd2026_node_group);
  }
  
-@@ -769,9 +832,31 @@ static const struct x86_i2c_client_info xiaomi_mipad2_i2c_clients[] __initconst
+@@ -787,10 +869,39 @@ static const struct x86_i2c_client_info xiaomi_mipad2_i2c_clients[] __initconst
+ 			.swnode = &ktd2026_node,
+ 		},
  		.adapter_path = "\\_SB_.PCI0.I2C3",
 +	}, {
-+		/* TFA9890A audio amplifier */
++		/*
++		 * TFA9890A audio amplifier.  Use the device names the DSDT
++		 * gives the ACPI-enumerated instances on a GMIN boot (SPAL at
++		 * 0x37 is the first NXP9890 in the namespace and becomes :00,
++		 * SPAR at 0x34 becomes :01), so both boot modes expose
++		 * identical client names to the machine driver.
++		 */
 +		.board_info = {
 +			.type = "tfa9890",
 +			.addr = 0x34,
-+			.dev_name = "tfa9890:00",
++			.dev_name = "NXP9890:01",
 +		},
 +		.adapter_path = "\\_SB_.PCI0.I2C2",
 +	}, {
@@ -108,7 +145,7 @@ index 165386ea3..7edf4d2c5 100644
 +		.board_info = {
 +			.type = "tfa9890",
 +			.addr = 0x37,
-+			.dev_name = "tfa9890:01",
++			.dev_name = "NXP9890:00",
 +		},
 +		.adapter_path = "\\_SB_.PCI0.I2C2",
  	},
@@ -116,6 +153,7 @@ index 165386ea3..7edf4d2c5 100644
  
 +static struct gpiod_lookup_table * const xiaomi_mipad2_gpio_lookup_tables[] = {
 +	&xiaomi_mipad2_codec_rt5659_gpios,
++	&xiaomi_mipad2_codec_rt5659_gpios_gmin,
 +	NULL
 +};
 +
@@ -124,9 +162,8 @@ index 165386ea3..7edf4d2c5 100644
  	.i2c_client_info = xiaomi_mipad2_i2c_clients,
  	.i2c_client_count = ARRAY_SIZE(xiaomi_mipad2_i2c_clients),
  	.init = xiaomi_mipad2_init,
-
 diff --git a/sound/soc/codecs/rt5659.c b/sound/soc/codecs/rt5659.c
-index a061028a1..c5be39f2d 100644
+index a2652fa6e..5a77b1e9c 100644
 --- a/sound/soc/codecs/rt5659.c
 +++ b/sound/soc/codecs/rt5659.c
 @@ -1135,7 +1135,8 @@ static bool rt5659_readable_register(struct device *dev, unsigned int reg)
@@ -156,7 +193,6 @@ index a061028a1..c5be39f2d 100644
  
  	return IRQ_HANDLED;
  }
-
 diff --git a/sound/soc/codecs/tfa989x.c b/sound/soc/codecs/tfa989x.c
 index 79847a90a..6c9cb9938 100644
 --- a/sound/soc/codecs/tfa989x.c
@@ -284,12 +320,11 @@ index 79847a90a..6c9cb9938 100644
  };
  module_i2c_driver(tfa989x_i2c_driver);
  
-
 diff --git a/sound/soc/intel/boards/Kconfig b/sound/soc/intel/boards/Kconfig
-index 033be4d3e..405cb017a 100644
+index cc10ae58b..30f51436d 100644
 --- a/sound/soc/intel/boards/Kconfig
 +++ b/sound/soc/intel/boards/Kconfig
-@@ -138,6 +138,19 @@ config SND_SOC_INTEL_BYTCR_WM5102_MACH
+@@ -144,6 +144,19 @@ config SND_SOC_INTEL_BYTCR_WM5102_MACH
  	  Say Y if you have such a device.
  	  If unsure select "N".
  
@@ -309,20 +344,19 @@ index 033be4d3e..405cb017a 100644
  config SND_SOC_INTEL_CHT_BSW_RT5672_MACH
  	tristate "Cherrytrail & Braswell with RT5672 codec"
  	depends on I2C && ACPI
-
 diff --git a/sound/soc/intel/boards/Makefile b/sound/soc/intel/boards/Makefile
-index a570b5b40..01224b7ef 100644
+index fcd517d6c..763a585d7 100644
 --- a/sound/soc/intel/boards/Makefile
 +++ b/sound/soc/intel/boards/Makefile
-@@ -8,6 +8,7 @@ snd-soc-sst-bxt-rt298-objs := bxt_rt298.o
- snd-soc-sst-sof-pcm512x-objs := sof_pcm512x.o
- snd-soc-sst-sof-wm8804-objs := sof_wm8804.o
- snd-soc-sst-glk-rt5682_max98357a-objs := glk_rt5682_max98357a.o
+@@ -8,6 +8,7 @@ snd-soc-sst-sof-wm8804-y := sof_wm8804.o
+ snd-soc-sst-bytcr-rt5640-y := bytcr_rt5640.o
+ snd-soc-sst-bytcr-rt5651-y := bytcr_rt5651.o
+ snd-soc-sst-bytcr-wm5102-y := bytcr_wm5102.o
 +snd-soc-sst-cht-bsw-rt5659-y := cht_bsw_rt5659.o
- snd-soc-sst-bytcr-rt5640-objs := bytcr_rt5640.o
- snd-soc-sst-bytcr-rt5651-objs := bytcr_rt5651.o
- snd-soc-sst-bytcr-wm5102-objs := bytcr_wm5102.o
-@@ -60,6 +61,7 @@ obj-$(CONFIG_SND_SOC_INTEL_BDW_RT5677_MACH) += snd-soc-sst-bdw-rt5677-mach.o
+ snd-soc-sst-cht-bsw-rt5672-y := cht_bsw_rt5672.o
+ snd-soc-sst-cht-bsw-rt5645-y := cht_bsw_rt5645.o
+ snd-soc-sst-cht-bsw-max98090_ti-y := cht_bsw_max98090_ti.o
+@@ -40,6 +41,7 @@ obj-$(CONFIG_SND_SOC_INTEL_BDW_RT5677_MACH) += snd-soc-sst-bdw-rt5677-mach.o
  obj-$(CONFIG_SND_SOC_INTEL_BYTCR_RT5640_MACH) += snd-soc-sst-bytcr-rt5640.o
  obj-$(CONFIG_SND_SOC_INTEL_BYTCR_RT5651_MACH) += snd-soc-sst-bytcr-rt5651.o
  obj-$(CONFIG_SND_SOC_INTEL_BYTCR_WM5102_MACH) += snd-soc-sst-bytcr-wm5102.o
@@ -330,13 +364,12 @@ index a570b5b40..01224b7ef 100644
  obj-$(CONFIG_SND_SOC_INTEL_CHT_BSW_RT5672_MACH) += snd-soc-sst-cht-bsw-rt5672.o
  obj-$(CONFIG_SND_SOC_INTEL_CHT_BSW_RT5645_MACH) += snd-soc-sst-cht-bsw-rt5645.o
  obj-$(CONFIG_SND_SOC_INTEL_CHT_BSW_MAX98090_TI_MACH) += snd-soc-sst-cht-bsw-max98090_ti.o
-
 diff --git a/sound/soc/intel/boards/cht_bsw_rt5659.c b/sound/soc/intel/boards/cht_bsw_rt5659.c
 new file mode 100644
-index 000000000..0237dab37
+index 0000000..8fd6fbee8
 --- /dev/null
 +++ b/sound/soc/intel/boards/cht_bsw_rt5659.c
-@@ -0,0 +1,885 @@
+@@ -0,0 +1,908 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + *  cht_bsw_rt5659.c - ASoc Machine driver for Intel Cherryview-based platforms
@@ -465,7 +498,8 @@ index 000000000..0237dab37
 +	for_each_card_components(card, component) {
 +		int ret;
 +
-+		if (strncmp(component->name, "i2c-tfa9890", 11))
++		/* 功放两种引导统一为 NXP9890 命名（见 other.c 板级数据） */
++		if (strncmp(component->name, "i2c-NXP9890", 11))
 +			continue;
 +
 +		/*
@@ -889,10 +923,14 @@ index 000000000..0237dab37
 +	DAILINK_COMP_ARRAY(COMP_CPU("deepbuffer-cpu-dai")));
 +
 +/*
-+ * 这颗 codec 的 i2c client 名。板子的 ACPI 只暴露 10EC5659:01，
-+ * 直接写死即可 —— 原来的运行时 fixup（acpi_dev_get_first_match_dev）
-+ * 只会改一个 dailink，在多处引用同一 codec 时反而把名字改错，
-+ * 导致找不到 codec DAI 而 EPROBE_DEFER。
++ * 这颗 codec 的 i2c client 名（默认值；模板 cht_bsw_rt5672 的
++ * RT5672_I2C_DEFAULT 同款写法）。命名空间里有两个 10EC5659：RTK1
++ * 在前、RTK3 在后，i2c 实例号按命名空间顺序编，在位的那颗 win
++ * （OSID=1）= RTK3 = "i2c-10EC5659:01"，GMIN（OSID=4）= RTK1 =
++ * "i2c-10EC5659:00"。原来照搬 5672 的运行时 fixup 只把名字写回
++ * 一个 dailink，多处引用同一 codec 时漏改的挂着默认名，导致找不到
++ * codec DAI 而 EPROBE_DEFER，因此这里写死 win 在位的 ":01" 兜底，
++ * probe 里用同一 fixup 按实际在位设备改写全部引用。
 + */
 +#define RT5659_I2C_NAME	"i2c-10EC5659:01"
 +SND_SOC_DAILINK_DEF(ssp2_port,
@@ -920,12 +958,18 @@ index 000000000..0237dab37
 +	DAILINK_COMP_ARRAY(COMP_CODEC(RT5659_I2C_NAME,
 +					  "rt5659-aif2")));
 +
++/*
++ * 功放统一使用 ACPI 命名（见 other.c 的 xiaomi_mipad2_i2c_clients）：
++ * 0x34 = SPAR = 第二个 NXP9890 = "i2c-NXP9890:01"（左），
++ * 0x37 = SPAL = 第一个 = "i2c-NXP9890:00"（右）。
++ * win/GMIN 两种引导一致，无需运行时探测。
++ */
 +SND_SOC_DAILINK_DEF(spk_l_codec,
-+	DAILINK_COMP_ARRAY(COMP_CODEC("i2c-tfa9890:00",
++	DAILINK_COMP_ARRAY(COMP_CODEC("i2c-NXP9890:01",
 +					  "tfa989x-hifi")));
 +
 +SND_SOC_DAILINK_DEF(spk_r_codec,
-+	DAILINK_COMP_ARRAY(COMP_CODEC("i2c-tfa9890:01",
++	DAILINK_COMP_ARRAY(COMP_CODEC("i2c-NXP9890:00",
 +					  "tfa989x-hifi")));
 +
 +static const struct snd_soc_pcm_stream nxp_tfa989x_params[] = {
@@ -947,8 +991,6 @@ index 000000000..0237dab37
 +		.stream_name = "Audio",
 +		.nonatomic = true,
 +		.dynamic = 1,
-+		.dpcm_playback = 1,
-+		.dpcm_capture = 1,
 +		.ops = &cht_aif1_ops,
 +		SND_SOC_DAILINK_REG(media, dummy, platform),
 +	},
@@ -957,7 +999,7 @@ index 000000000..0237dab37
 +		.stream_name = "Deep-Buffer Audio",
 +		.nonatomic = true,
 +		.dynamic = 1,
-+		.dpcm_playback = 1,
++		.playback_only = 1,
 +		.ops = &cht_aif1_ops,
 +		SND_SOC_DAILINK_REG(deepbuffer, dummy, platform),
 +	},
@@ -970,8 +1012,6 @@ index 000000000..0237dab37
 +		.no_pcm = 1,
 +		.init = cht_codec_init,
 +		.be_hw_params_fixup = cht_codec_fixup,
-+		.dpcm_playback = 1,
-+		.dpcm_capture = 1,
 +		.ops = &cht_be_ssp2_ops,
 +		SND_SOC_DAILINK_REG(ssp2_port, ssp2_codec, platform),
 +		.ignore_suspend = 1,
@@ -1006,15 +1046,11 @@ index 000000000..0237dab37
 +		 */
 +		.name = "Dummy-TFA989x Speaker L",
 +		.no_pcm = 1,
-+		.dpcm_playback = 1,
-+		.dpcm_capture = 1,
 +		.ignore_suspend = 1,
 +		SND_SOC_DAILINK_REG(dummy, spk_l_codec),
 +	}, {
 +		.name = "Dummy-TFA989x Speaker R",
 +		.no_pcm = 1,
-+		.dpcm_playback = 1,
-+		.dpcm_capture = 1,
 +		.ignore_suspend = 1,
 +		SND_SOC_DAILINK_REG(dummy, spk_r_codec),
 +	},
@@ -1067,8 +1103,8 @@ index 000000000..0237dab37
 + * 重名靠这里的 name_prefix 消解。左右归属只在此处声明，codec 驱动不参与。
 + */
 +static struct snd_soc_codec_conf cht_tfa_codec_conf[] = {
-+	{ .dlc.name = "i2c-tfa9890:00", .name_prefix = "Left" },
-+	{ .dlc.name = "i2c-tfa9890:01", .name_prefix = "Right" },
++	{ .dlc.name = "i2c-NXP9890:01", .name_prefix = "Left" },
++	{ .dlc.name = "i2c-NXP9890:00", .name_prefix = "Right" },
 +};
 +
 +/* SoC card */
@@ -1096,6 +1132,7 @@ index 000000000..0237dab37
 +	struct snd_soc_acpi_mach *mach = pdev->dev.platform_data;
 +	struct sst_platform_info *pdata;
 +	const char *platform_name;
++	struct acpi_device *adev;
 +	bool sof_parent;
 +	int dai_index = 0;
 +	int i;
@@ -1128,18 +1165,37 @@ index 000000000..0237dab37
 +	else{
 +		pr_info("cht-bsw-rt5659 index %d dai codec name %s\n", dai_index, cht_dailink[dai_index].codecs->name);
 +
-+		/*
-+		 * codec 名已在 RT5659_I2C_NAME 里写死，不再做运行时 ACPI 探测：
-+		 * 那套逻辑只改第一个匹配的 dailink，而我们有两处引用同一 codec
-+		 * （SSP2-Codec 与 Codec AIF2 Port），会被改成不存在的实例名。
-+		 */
-+
 +		/* Use SSP0 on Bay Trail CR devices */
 +		if (soc_intel_is_byt() && mach->mach_params.acpi_ipc_irq_index == 0) {
 +			cht_dailink[dai_index].cpus->dai_name = "ssp0-port";
 +			drv->use_ssp0 = true;
 +		}
 +	}
++
++	/*
++	 * fixup codec name based on HID —— 与模板 cht_bsw_rt5672 相同的机制：
++	 * acpi_dev_name() 自带按命名空间顺序编的实例号，在位的那颗 win
++	 * （OSID=1）= RTK3 = ":01"，GMIN（OSID=4）= RTK1 = ":00"。
++	 * 5672 只把名字写回一个 dailink；本机多处引用同一 codec（SSP2-Codec
++	 * 与 Codec AIF2 Port），漏改的会挂着写死的默认名导致 EPROBE_DEFER，
++	 * 所以把所有仍为默认名的引用一并替换。用独立计数器，不动上面的 i。
++	 */
++	adev = acpi_dev_get_first_match_dev(mach->id, NULL, -1);
++	if (adev) {
++		int k, m;
++
++		snprintf(drv->codec_name, sizeof(drv->codec_name),
++			 "i2c-%s", acpi_dev_name(adev));
++		for (k = 0; k < ARRAY_SIZE(cht_dailink); k++) {
++			struct snd_soc_dai_link *l = &cht_dailink[k];
++
++			for (m = 0; m < l->num_codecs; m++)
++				if (l->codecs[m].name &&
++				    !strcmp(l->codecs[m].name, RT5659_I2C_NAME))
++					l->codecs[m].name = drv->codec_name;
++		}
++	}
++	acpi_dev_put(adev);
 +
 +	/* override platform name, if required */
 +	snd_soc_card_cht.dev = &pdev->dev;
@@ -1223,10 +1279,10 @@ index 000000000..0237dab37
 +MODULE_LICENSE("GPL v2");
 +MODULE_ALIAS("platform:cht-bsw-rt5659");
 diff --git a/sound/soc/intel/common/soc-acpi-intel-cht-match.c b/sound/soc/intel/common/soc-acpi-intel-cht-match.c
-index 0b930c91b..6afcb6eea 100644
+index e4c3492a0..fd0ab9af2 100644
 --- a/sound/soc/intel/common/soc-acpi-intel-cht-match.c
 +++ b/sound/soc/intel/common/soc-acpi-intel-cht-match.c
-@@ -138,6 +138,11 @@ static const struct snd_soc_acpi_codecs da7213_comp_ids = {
+@@ -130,6 +130,11 @@ static const struct snd_soc_acpi_codecs da7213_comp_ids = {
  
  /* Cherryview-based platforms: CherryTrail and Braswell */
  struct snd_soc_acpi_mach  snd_soc_acpi_intel_cherrytrail_machines[] = {
@@ -1238,3 +1294,4 @@ index 0b930c91b..6afcb6eea 100644
  	{
  		.comp_ids = &rt5670_comp_ids,
  		.drv_name = "cht-bsw-rt5672",
+

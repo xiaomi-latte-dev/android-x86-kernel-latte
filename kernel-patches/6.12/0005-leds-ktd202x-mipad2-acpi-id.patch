@@ -1,0 +1,29 @@
+diff --git a/drivers/leds/rgb/leds-ktd202x.c b/drivers/leds/rgb/leds-ktd202x.c
+index d5c4421..ad54a20 100644
+--- a/drivers/leds/rgb/leds-ktd202x.c
++++ b/drivers/leds/rgb/leds-ktd202x.c
+@@ -608,6 +608,12 @@ static void ktd202x_shutdown(struct i2c_client *client)
+ 
+ static const struct i2c_device_id ktd202x_id[] = {
+ 	{"ktd2026", KTD2026_NUM_LEDS},
++	/*
++	 * Xiaomi Mi Pad 2: a non-Windows OSID boot exposes the KTD2026
++	 * through ACPI under this HID; the i2c core copies the HID into
++	 * client->name, so i2c_get_match_data() resolves through here.
++	 */
++	{"KTD20260", KTD2026_NUM_LEDS},
+ 	{"ktd2027", KTD2027_NUM_LEDS},
+ 	{}
+ };
+diff --git a/drivers/platform/x86/x86-android-tablets/other.c b/drivers/platform/x86/x86-android-tablets/other.c
+index 9662189..71465c5 100644
+--- a/drivers/platform/x86/x86-android-tablets/other.c
++++ b/drivers/platform/x86/x86-android-tablets/other.c
+@@ -818,6 +818,7 @@ static int __init xiaomi_mipad2_init(struct device *dev)
+ 	if (ret)
+ 		goto err_unregister_ktd2026;
+ 
++	xiaomi_mipad2_attach_acpi_swnode("KTD20260", &ktd2026_node);
+ 	xiaomi_mipad2_attach_acpi_swnode("TXN27520", &fg_bq25890_supply_node);
+ 
+ 	client_dev = bus_find_device(&i2c_bus_type, NULL, NULL, match_rt5659_client);

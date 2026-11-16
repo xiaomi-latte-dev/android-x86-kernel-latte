@@ -1,3 +1,1767 @@
+diff --git a/drivers/media/i2c/Kconfig b/drivers/media/i2c/Kconfig
+index d4082a86f..a847c0779 100644
+--- a/drivers/media/i2c/Kconfig
++++ b/drivers/media/i2c/Kconfig
+@@ -436,6 +436,29 @@ config VIDEO_OV5693
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called ov5693.
+ 
++config VIDEO_DW9761
++	tristate "Dongwoon DW9761 VCM support"
++	depends on I2C && VIDEO_DEV
++	select V4L2_CCI_I2C
++	help
++	  This is a driver for the Dongwoon DW9761 voice coil motor, used as
++	  the autofocus actuator on some camera modules.
++
++	  To compile this driver as a module, choose M here: the
++	  module will be called dw9761.
++
++config VIDEO_T4KA3
++	tristate "Toshiba T4KA3 sensor support"
++	depends on ACPI || COMPILE_TEST
++	depends on GPIOLIB
++	select V4L2_CCI_I2C
++	help
++	  This is a Video4Linux2 sensor driver for the Toshiba T4KA3 8 MP
++	  camera sensor.
++
++	  To compile this driver as a module, choose M here: the
++	  module will be called t4ka3.
++
+ config VIDEO_OV5695
+ 	tristate "OmniVision OV5695 sensor support"
+ 	help
+diff --git a/drivers/media/i2c/Makefile b/drivers/media/i2c/Makefile
+index 80b00d39b..05b8a894c 100644
+--- a/drivers/media/i2c/Makefile
++++ b/drivers/media/i2c/Makefile
+@@ -90,6 +90,8 @@ obj-$(CONFIG_VIDEO_OV5648) += ov5648.o
+ obj-$(CONFIG_VIDEO_OV5670) += ov5670.o
+ obj-$(CONFIG_VIDEO_OV5675) += ov5675.o
+ obj-$(CONFIG_VIDEO_OV5693) += ov5693.o
++obj-$(CONFIG_VIDEO_T4KA3) += t4ka3.o
++obj-$(CONFIG_VIDEO_DW9761) += dw9761.o
+ obj-$(CONFIG_VIDEO_OV5695) += ov5695.o
+ obj-$(CONFIG_VIDEO_OV6650) += ov6650.o
+ obj-$(CONFIG_VIDEO_OV7251) += ov7251.o
+diff --git a/drivers/media/i2c/dw9761.c b/drivers/media/i2c/dw9761.c
+new file mode 100644
+index 000000000..3bbe6902f
+--- /dev/null
++++ b/drivers/media/i2c/dw9761.c
+@@ -0,0 +1,350 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Dongwoon DW9761 VCM (voice coil motor) driver.
++ *
++ * The register layout follows the Dongwoon family: ID at 0x00, control at
++ * 0x02, 16-bit VCM current at 0x03, mode at 0x06, VCM frequency at 0x07 and
++ * an extra preload register at 0x08 which the DW9719 does not have.
++ *
++ * Structure mirrors drivers/media/i2c/dw9719.c from upstream.
++ */
++
++#include <linux/delay.h>
++#include <linux/i2c.h>
++#include <linux/pm_runtime.h>
++#include <linux/regulator/consumer.h>
++#include <linux/types.h>
++
++#include <media/v4l2-cci.h>
++#include <media/v4l2-common.h>
++#include <media/v4l2-ctrls.h>
++#include <media/v4l2-subdev.h>
++
++#define DW9761_MAX_FOCUS_POS	1023
++#define DW9761_CTRL_STEPS	16
++#define DW9761_CTRL_DELAY_US	1000
++
++#define DW9761_INFO			CCI_REG8(0)
++#define DW9761_ID			0xF4
++
++#define DW9761_CONTROL			CCI_REG8(2)
++#define DW9761_ENABLE_RINGING		0x02
++
++#define DW9761_VCM_CURRENT		CCI_REG16(3)
++
++#define DW9761_MODE			CCI_REG8(6)
++#define DW9761_MODE_SAC3		0x61
++
++#define DW9761_VCM_FREQ			CCI_REG8(7)
++#define DW9761_DEFAULT_VCM_FREQ		0x3E
++
++#define DW9761_VCM_PRELOAD		CCI_REG8(8)
++#define DW9761_DEFAULT_VCM_PRELOAD	115
++
++#define to_dw9761_device(x) container_of(x, struct dw9761_device, sd)
++
++struct dw9761_device {
++	struct v4l2_subdev sd;
++	struct device *dev;
++	struct regmap *regmap;
++	struct regulator *regulator;
++	u32 vcm_freq;
++
++	struct dw9761_v4l2_ctrls {
++		struct v4l2_ctrl_handler handler;
++		struct v4l2_ctrl *focus;
++	} ctrls;
++};
++
++static int dw9761_detect(struct dw9761_device *dw9761)
++{
++	int ret;
++	u64 val;
++
++	ret = cci_read(dw9761->regmap, DW9761_INFO, &val, NULL);
++	if (ret < 0)
++		return ret;
++
++	if (val != DW9761_ID) {
++		dev_err(dw9761->dev, "Failed to detect correct id\n");
++		return -ENXIO;
++	}
++
++	return 0;
++}
++
++static int dw9761_power_down(struct dw9761_device *dw9761)
++{
++	return regulator_disable(dw9761->regulator);
++}
++
++static int dw9761_power_up(struct dw9761_device *dw9761)
++{
++	int ret;
++
++	ret = regulator_enable(dw9761->regulator);
++	if (ret)
++		return ret;
++
++	/* Jiggle SCL pin to wake up device */
++	cci_write(dw9761->regmap, DW9761_CONTROL, 1, &ret);
++
++	/* Need 100us to transit from SHUTDOWN to STANDBY */
++	fsleep(100);
++
++	cci_write(dw9761->regmap, DW9761_CONTROL, DW9761_ENABLE_RINGING, &ret);
++	cci_write(dw9761->regmap, DW9761_MODE, DW9761_MODE_SAC3, &ret);
++	cci_write(dw9761->regmap, DW9761_VCM_FREQ, dw9761->vcm_freq, &ret);
++	cci_write(dw9761->regmap, DW9761_VCM_PRELOAD,
++		  DW9761_DEFAULT_VCM_PRELOAD, &ret);
++
++	if (ret)
++		dw9761_power_down(dw9761);
++
++	return ret;
++}
++
++static int dw9761_t_focus_abs(struct dw9761_device *dw9761, s32 value)
++{
++	return cci_write(dw9761->regmap, DW9761_VCM_CURRENT, value, NULL);
++}
++
++static int dw9761_set_ctrl(struct v4l2_ctrl *ctrl)
++{
++	struct dw9761_device *dw9761 = container_of(ctrl->handler,
++						    struct dw9761_device,
++						    ctrls.handler);
++	int ret;
++
++	/* Only apply changes to the controls if the device is powered up */
++	if (!pm_runtime_get_if_in_use(dw9761->dev))
++		return 0;
++
++	switch (ctrl->id) {
++	case V4L2_CID_FOCUS_ABSOLUTE:
++		ret = dw9761_t_focus_abs(dw9761, ctrl->val);
++		break;
++	default:
++		ret = -EINVAL;
++	}
++
++	pm_runtime_put(dw9761->dev);
++
++	return ret;
++}
++
++static const struct v4l2_ctrl_ops dw9761_ctrl_ops = {
++	.s_ctrl = dw9761_set_ctrl,
++};
++
++static int dw9761_suspend(struct device *dev)
++{
++	struct v4l2_subdev *sd = dev_get_drvdata(dev);
++	struct dw9761_device *dw9761 = to_dw9761_device(sd);
++	int ret;
++	int val;
++
++	for (val = dw9761->ctrls.focus->val; val >= 0;
++	     val -= DW9761_CTRL_STEPS) {
++		ret = dw9761_t_focus_abs(dw9761, val);
++		if (ret)
++			return ret;
++
++		usleep_range(DW9761_CTRL_DELAY_US, DW9761_CTRL_DELAY_US + 10);
++	}
++
++	return dw9761_power_down(dw9761);
++}
++
++static int dw9761_resume(struct device *dev)
++{
++	struct v4l2_subdev *sd = dev_get_drvdata(dev);
++	struct dw9761_device *dw9761 = to_dw9761_device(sd);
++	int current_focus = dw9761->ctrls.focus->val;
++	int ret;
++	int val;
++
++	ret = dw9761_power_up(dw9761);
++	if (ret)
++		return ret;
++
++	for (val = current_focus % DW9761_CTRL_STEPS; val < current_focus;
++	     val += DW9761_CTRL_STEPS) {
++		ret = dw9761_t_focus_abs(dw9761, val);
++		if (ret)
++			goto err_power_down;
++
++		usleep_range(DW9761_CTRL_DELAY_US, DW9761_CTRL_DELAY_US + 10);
++	}
++
++	return 0;
++
++err_power_down:
++	dw9761_power_down(dw9761);
++	return ret;
++}
++
++static int dw9761_open(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
++{
++	return pm_runtime_resume_and_get(sd->dev);
++}
++
++static int dw9761_close(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
++{
++	pm_runtime_put(sd->dev);
++
++	return 0;
++}
++
++static const struct v4l2_subdev_internal_ops dw9761_internal_ops = {
++	.open = dw9761_open,
++	.close = dw9761_close,
++};
++
++static int dw9761_init_controls(struct dw9761_device *dw9761)
++{
++	const struct v4l2_ctrl_ops *ops = &dw9761_ctrl_ops;
++	int ret;
++
++	v4l2_ctrl_handler_init(&dw9761->ctrls.handler, 1);
++
++	dw9761->ctrls.focus = v4l2_ctrl_new_std(&dw9761->ctrls.handler, ops,
++						V4L2_CID_FOCUS_ABSOLUTE, 0,
++						DW9761_MAX_FOCUS_POS, 1, 0);
++
++	if (dw9761->ctrls.handler.error) {
++		dev_err(dw9761->dev, "Error initialising v4l2 ctrls\n");
++		ret = dw9761->ctrls.handler.error;
++		goto err_free_handler;
++	}
++
++	dw9761->sd.ctrl_handler = &dw9761->ctrls.handler;
++	return 0;
++
++err_free_handler:
++	v4l2_ctrl_handler_free(&dw9761->ctrls.handler);
++	return ret;
++}
++
++static const struct v4l2_subdev_ops dw9761_ops = { };
++
++static int dw9761_probe(struct i2c_client *client)
++{
++	struct dw9761_device *dw9761;
++	int ret;
++
++	dw9761 = devm_kzalloc(&client->dev, sizeof(*dw9761), GFP_KERNEL);
++	if (!dw9761)
++		return -ENOMEM;
++
++	dw9761->regmap = devm_cci_regmap_init_i2c(client, 8);
++	if (IS_ERR(dw9761->regmap))
++		return PTR_ERR(dw9761->regmap);
++
++	dw9761->dev = &client->dev;
++	dw9761->vcm_freq = DW9761_DEFAULT_VCM_FREQ;
++
++	/* Optional indication of VCM frequency */
++	device_property_read_u32(&client->dev, "dongwoon,vcm-freq",
++				 &dw9761->vcm_freq);
++
++	dw9761->regulator = devm_regulator_get(&client->dev, "vdd");
++	if (IS_ERR(dw9761->regulator))
++		return dev_err_probe(&client->dev, PTR_ERR(dw9761->regulator),
++				     "getting regulator\n");
++
++	v4l2_i2c_subdev_init(&dw9761->sd, client, &dw9761_ops);
++	dw9761->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
++	dw9761->sd.internal_ops = &dw9761_internal_ops;
++
++	ret = dw9761_init_controls(dw9761);
++	if (ret)
++		return ret;
++
++	ret = media_entity_pads_init(&dw9761->sd.entity, 0, NULL);
++	if (ret < 0)
++		goto err_free_ctrl_handler;
++
++	dw9761->sd.entity.function = MEDIA_ENT_F_LENS;
++
++	/*
++	 * We need the driver to work in the event that pm runtime is disable in
++	 * the kernel, so power up and verify the chip now. In the event that
++	 * runtime pm is disabled this will leave the chip on, so that the lens
++	 * will work.
++	 */
++
++	ret = dw9761_power_up(dw9761);
++	if (ret)
++		goto err_cleanup_media;
++
++	ret = dw9761_detect(dw9761);
++	if (ret)
++		goto err_powerdown;
++
++	pm_runtime_set_active(&client->dev);
++	pm_runtime_get_noresume(&client->dev);
++	pm_runtime_enable(&client->dev);
++
++	ret = v4l2_async_register_subdev(&dw9761->sd);
++	if (ret < 0)
++		goto err_pm_runtime;
++
++	pm_runtime_set_autosuspend_delay(&client->dev, 1000);
++	pm_runtime_use_autosuspend(&client->dev);
++	pm_runtime_put_autosuspend(&client->dev);
++
++	return ret;
++
++err_pm_runtime:
++	pm_runtime_disable(&client->dev);
++	pm_runtime_put_noidle(&client->dev);
++err_powerdown:
++	dw9761_power_down(dw9761);
++err_cleanup_media:
++	media_entity_cleanup(&dw9761->sd.entity);
++err_free_ctrl_handler:
++	v4l2_ctrl_handler_free(&dw9761->ctrls.handler);
++
++	return ret;
++}
++
++static void dw9761_remove(struct i2c_client *client)
++{
++	struct v4l2_subdev *sd = i2c_get_clientdata(client);
++	struct dw9761_device *dw9761 =
++		container_of(sd, struct dw9761_device, sd);
++
++	v4l2_async_unregister_subdev(sd);
++	v4l2_ctrl_handler_free(&dw9761->ctrls.handler);
++	media_entity_cleanup(&dw9761->sd.entity);
++
++	pm_runtime_disable(&client->dev);
++	if (!pm_runtime_status_suspended(&client->dev))
++		dw9761_power_down(dw9761);
++	pm_runtime_set_suspended(&client->dev);
++}
++
++static const struct i2c_device_id dw9761_id_table[] = {
++	{ "dw9761" },
++	{ }
++};
++MODULE_DEVICE_TABLE(i2c, dw9761_id_table);
++
++static DEFINE_RUNTIME_DEV_PM_OPS(dw9761_pm_ops, dw9761_suspend, dw9761_resume,
++				 NULL);
++
++static struct i2c_driver dw9761_i2c_driver = {
++	.driver = {
++		.name = "dw9761",
++		.pm = pm_sleep_ptr(&dw9761_pm_ops),
++	},
++	.probe = dw9761_probe,
++	.remove = dw9761_remove,
++	.id_table = dw9761_id_table,
++};
++module_i2c_driver(dw9761_i2c_driver);
++
++MODULE_AUTHOR("Daniel Scally <djrscally@gmail.com>");
++MODULE_DESCRIPTION("DW9761 VCM Driver");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/media/i2c/ov5693.c b/drivers/media/i2c/ov5693.c
+index 488ee6d9d..d6200a03a 100644
+--- a/drivers/media/i2c/ov5693.c
++++ b/drivers/media/i2c/ov5693.c
+@@ -141,7 +141,6 @@ struct ov5693_device {
+ 
+ 	struct gpio_desc *reset;
+ 	struct gpio_desc *powerdown;
+-	struct gpio_desc *privacy_led;
+ 	struct regulator_bulk_data supplies[OV5693_NUM_SUPPLIES];
+ 	struct clk *xvclk;
+ 
+@@ -154,7 +153,6 @@ struct ov5693_device {
+ 		unsigned int inc_y_odd;
+ 		unsigned int vts;
+ 	} mode;
+-	bool streaming;
+ 
+ 	struct v4l2_subdev sd;
+ 	struct media_pad pad;
+@@ -658,7 +656,6 @@ static int ov5693_sensor_init(struct ov5693_device *ov5693)
+ 
+ static void ov5693_sensor_powerdown(struct ov5693_device *ov5693)
+ {
+-	gpiod_set_value_cansleep(ov5693->privacy_led, 0);
+ 	gpiod_set_value_cansleep(ov5693->reset, 1);
+ 	gpiod_set_value_cansleep(ov5693->powerdown, 1);
+ 
+@@ -688,7 +685,6 @@ static int ov5693_sensor_powerup(struct ov5693_device *ov5693)
+ 
+ 	gpiod_set_value_cansleep(ov5693->powerdown, 0);
+ 	gpiod_set_value_cansleep(ov5693->reset, 0);
+-	gpiod_set_value_cansleep(ov5693->privacy_led, 1);
+ 
+ 	usleep_range(5000, 7500);
+ 
+@@ -996,8 +992,6 @@ static int ov5693_s_stream(struct v4l2_subdev *sd, int enable)
+ 	if (ret)
+ 		goto err_power_down;
+ 
+-	ov5693->streaming = !!enable;
+-
+ 	if (!enable)
+ 		pm_runtime_put(ov5693->dev);
+ 
+@@ -1196,13 +1190,6 @@ static int ov5693_configure_gpios(struct ov5693_device *ov5693)
+ 		return PTR_ERR(ov5693->powerdown);
+ 	}
+ 
+-	ov5693->privacy_led = devm_gpiod_get_optional(ov5693->dev, "privacy-led",
+-						      GPIOD_OUT_LOW);
+-	if (IS_ERR(ov5693->privacy_led)) {
+-		dev_err(ov5693->dev, "Error fetching privacy-led GPIO\n");
+-		return PTR_ERR(ov5693->privacy_led);
+-	}
+-
+ 	return 0;
+ }
+ 
+@@ -1229,7 +1216,8 @@ static int ov5693_check_hwcfg(struct ov5693_device *ov5693)
+ 
+ 	endpoint = fwnode_graph_get_next_endpoint(fwnode, NULL);
+ 	if (!endpoint)
+-		return -EPROBE_DEFER; /* Could be provided by cio2-bridge */
++		return dev_err_probe(ov5693->dev, -EPROBE_DEFER,
++				     "waiting for fwnode graph endpoint\n");
+ 
+ 	ret = v4l2_fwnode_endpoint_alloc_parse(endpoint, &bus_cfg);
+ 	fwnode_handle_put(endpoint);
+diff --git a/drivers/media/i2c/t4ka3.c b/drivers/media/i2c/t4ka3.c
+new file mode 100644
+index 000000000..55f334ae5
+--- /dev/null
++++ b/drivers/media/i2c/t4ka3.c
+@@ -0,0 +1,1119 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Support for T4KA3 8M camera sensor.
++ *
++ * Copyright (C) 2015 Intel Corporation. All Rights Reserved.
++ * Copyright (C) 2016 XiaoMi, Inc.
++ * Copyright (C) 2024 Hans de Goede <hansg@kernel.org>
++ * Copyright (C) 2026 Kate Hsuan <hpa@redhat.com>
++ */
++
++#include <linux/acpi.h>
++#include <linux/bits.h>
++#include <linux/delay.h>
++#include <linux/dev_printk.h>
++#include <linux/device.h>
++#include <linux/err.h>
++#include <linux/errno.h>
++#include <linux/gpio/consumer.h>
++#include <linux/i2c.h>
++#include <linux/mutex.h>
++#include <linux/pm_runtime.h>
++#include <linux/regmap.h>
++#include <linux/types.h>
++
++#include <media/media-entity.h>
++#include <media/v4l2-async.h>
++#include <media/v4l2-cci.h>
++#include <media/v4l2-common.h>
++#include <media/v4l2-ctrls.h>
++#include <media/v4l2-fwnode.h>
++#include <media/v4l2-subdev.h>
++
++#define T4KA3_NATIVE_WIDTH			3280
++#define T4KA3_NATIVE_HEIGHT			2464
++#define T4KA3_NATIVE_START_LEFT			0
++#define T4KA3_NATIVE_START_TOP			0
++#define T4KA3_ACTIVE_WIDTH			3280
++#define T4KA3_ACTIVE_HEIGHT			2460
++#define T4KA3_ACTIVE_START_LEFT			0
++#define T4KA3_ACTIVE_START_TOP			2
++#define T4KA3_MIN_CROP_WIDTH			2
++#define T4KA3_MIN_CROP_HEIGHT			2
++
++#define T4KA3_PIXELS_PER_LINE			3440
++#define T4KA3_LINES_PER_FRAME_30FPS		2492
++#define T4KA3_FPS				30
++#define T4KA3_PIXEL_RATE \
++	(T4KA3_PIXELS_PER_LINE * T4KA3_LINES_PER_FRAME_30FPS * T4KA3_FPS)
++
++/*
++ * TODO this really should be derived from the 19.2 MHz xvclk combined
++ * with the PLL settings. But without a datasheet this is the closest
++ * approximation possible.
++ *
++ * link-freq = pixel_rate * bpp / (lanes * 2)
++ * (lanes * 2) because CSI lanes use double-data-rate (DDR) signalling.
++ * bpp = 10 and lanes = 4
++ */
++#define T4KA3_LINK_FREQ				((u64)T4KA3_PIXEL_RATE * 10 / 8)
++
++/* For enum_frame_size() full-size + binned-/quarter-size */
++#define T4KA3_FRAME_SIZES			2
++
++#define T4KA3_REG_PRODUCT_ID_HIGH		CCI_REG8(0x0000)
++#define T4KA3_REG_PRODUCT_ID_LOW		CCI_REG8(0x0001)
++#define T4KA3_PRODUCT_ID			0x1490
++
++#define T4KA3_REG_STREAM			CCI_REG8(0x0100)
++#define T4KA3_REG_IMG_ORIENTATION		CCI_REG8(0x0101)
++#define T4KA3_HFLIP_BIT				BIT(0)
++#define T4KA3_VFLIP_BIT				BIT(1)
++#define T4KA3_REG_PARAM_HOLD			CCI_REG8(0x0104)
++#define T4KA3_REG_COARSE_INTEGRATION_TIME	CCI_REG16(0x0202)
++#define T4KA3_COARSE_INTEGRATION_TIME_MARGIN	6
++#define T4KA3_REG_DIGGAIN_GREEN_R		CCI_REG16(0x020e)
++#define T4KA3_REG_DIGGAIN_RED			CCI_REG16(0x0210)
++#define T4KA3_REG_DIGGAIN_BLUE			CCI_REG16(0x0212)
++#define T4KA3_REG_DIGGAIN_GREEN_B		CCI_REG16(0x0214)
++#define T4KA3_REG_GLOBAL_GAIN			CCI_REG16(0x0234)
++#define T4KA3_MIN_GLOBAL_GAIN_SUPPORTED		0x0080
++#define T4KA3_MAX_GLOBAL_GAIN_SUPPORTED		0x07ff
++#define T4KA3_REG_FRAME_LENGTH_LINES		CCI_REG16(0x0340) /* aka VTS */
++/* FIXME: need a datasheet to verify the min + max vblank values */
++#define T4KA3_MIN_VBLANK			4
++#define T4KA3_MAX_VBLANK			0xffff
++#define T4KA3_REG_PIXELS_PER_LINE		CCI_REG16(0x0342) /* aka HTS */
++/* These 2 being horz/vert start is a guess (no datasheet), always 0 */
++#define T4KA3_REG_HORZ_START			CCI_REG16(0x0344)
++#define T4KA3_REG_VERT_START			CCI_REG16(0x0346)
++/* Always 3279 (T4KA3_NATIVE_WIDTH - 1, window is used to crop */
++#define T4KA3_REG_HORZ_END			CCI_REG16(0x0348)
++/* Always 2463 (T4KA3_NATIVE_HEIGHT - 1, window is used to crop */
++#define T4KA3_REG_VERT_END			CCI_REG16(0x034a)
++/* Output size (after cropping/window) */
++#define T4KA3_REG_HORZ_OUTPUT_SIZE		CCI_REG16(0x034c)
++#define T4KA3_REG_VERT_OUTPUT_SIZE		CCI_REG16(0x034e)
++/* Window/crop start + size *after* binning */
++#define T4KA3_REG_WIN_START_X			CCI_REG16(0x0408)
++#define T4KA3_REG_WIN_START_Y			CCI_REG16(0x040a)
++#define T4KA3_REG_WIN_WIDTH			CCI_REG16(0x040c)
++#define T4KA3_REG_WIN_HEIGHT			CCI_REG16(0x040e)
++#define T4KA3_REG_TEST_PATTERN_MODE		CCI_REG8(0x0601)
++/* Unknown register at address 0x0900 */
++#define T4KA3_REG_0900				CCI_REG8(0x0900)
++#define T4KA3_REG_BINNING			CCI_REG8(0x0901)
++#define T4KA3_BINNING_VAL(_bin) \
++({ \
++	typeof(_bin) (b) = (_bin); \
++	((b) << 4) | (b); \
++})
++
++#define to_t4ka3_sensor(_sd) container_of_const(_sd, \
++						struct t4ka3_data, sd)
++#define ctrl_to_t4ka3(_ctrl) container_of_const((_ctrl)->handler, \
++						struct t4ka3_data, \
++						ctrls.handler)
++
++struct t4ka3_ctrls {
++	struct v4l2_ctrl_handler handler;
++	struct v4l2_ctrl *hflip;
++	struct v4l2_ctrl *vflip;
++	struct v4l2_ctrl *vblank;
++	struct v4l2_ctrl *hblank;
++	struct v4l2_ctrl *exposure;
++	struct v4l2_ctrl *gain;
++	struct v4l2_ctrl *test_pattern;
++	struct v4l2_ctrl *link_freq;
++	struct v4l2_ctrl *pixel_rate;
++};
++
++struct t4ka3_mode {
++	int binning;
++	u16 win_x;
++	u16 win_y;
++};
++
++struct t4ka3_data {
++	struct v4l2_subdev sd;
++	struct media_pad pad;
++	struct mutex lock; /* serialize sensor's ioctl */
++	struct t4ka3_ctrls ctrls;
++	struct t4ka3_mode mode;
++	struct device *dev;
++	struct regmap *regmap;
++	struct gpio_desc *powerdown_gpio;
++	struct gpio_desc *reset_gpio;
++	int streaming;
++
++	/* MIPI lane info */
++	u32 link_freq_index;
++	u8 mipi_lanes;
++};
++
++/* init settings */
++static const struct cci_reg_sequence t4ka3_init_config[] = {
++	{ CCI_REG8(0x4136), 0x13 },
++	{ CCI_REG8(0x4137), 0x33 },
++	{ CCI_REG8(0x3094), 0x01 },
++	{ CCI_REG8(0x0233), 0x01 },
++	{ CCI_REG8(0x4B06), 0x01 },
++	{ CCI_REG8(0x4B07), 0x01 },
++	{ CCI_REG8(0x3028), 0x01 },
++	{ CCI_REG8(0x3032), 0x14 },
++	{ CCI_REG8(0x305C), 0x0C },
++	{ CCI_REG8(0x306D), 0x0A },
++	{ CCI_REG8(0x3071), 0xFA },
++	{ CCI_REG8(0x307E), 0x0A },
++	{ CCI_REG8(0x307F), 0xFC },
++	{ CCI_REG8(0x3091), 0x04 },
++	{ CCI_REG8(0x3092), 0x60 },
++	{ CCI_REG8(0x3096), 0xC0 },
++	{ CCI_REG8(0x3100), 0x07 },
++	{ CCI_REG8(0x3101), 0x4C },
++	{ CCI_REG8(0x3118), 0xCC },
++	{ CCI_REG8(0x3139), 0x06 },
++	{ CCI_REG8(0x313A), 0x06 },
++	{ CCI_REG8(0x313B), 0x04 },
++	{ CCI_REG8(0x3143), 0x02 },
++	{ CCI_REG8(0x314F), 0x0E },
++	{ CCI_REG8(0x3169), 0x99 },
++	{ CCI_REG8(0x316A), 0x99 },
++	{ CCI_REG8(0x3171), 0x05 },
++	{ CCI_REG8(0x31A1), 0xA7 },
++	{ CCI_REG8(0x31A2), 0x9C },
++	{ CCI_REG8(0x31A3), 0x8F },
++	{ CCI_REG8(0x31A4), 0x75 },
++	{ CCI_REG8(0x31A5), 0xEE },
++	{ CCI_REG8(0x31A6), 0xEA },
++	{ CCI_REG8(0x31A7), 0xE4 },
++	{ CCI_REG8(0x31A8), 0xE4 },
++	{ CCI_REG8(0x31DF), 0x05 },
++	{ CCI_REG8(0x31EC), 0x1B },
++	{ CCI_REG8(0x31ED), 0x1B },
++	{ CCI_REG8(0x31EE), 0x1B },
++	{ CCI_REG8(0x31F0), 0x1B },
++	{ CCI_REG8(0x31F1), 0x1B },
++	{ CCI_REG8(0x31F2), 0x1B },
++	{ CCI_REG8(0x3204), 0x3F },
++	{ CCI_REG8(0x3205), 0x03 },
++	{ CCI_REG8(0x3210), 0x01 },
++	{ CCI_REG8(0x3216), 0x68 },
++	{ CCI_REG8(0x3217), 0x58 },
++	{ CCI_REG8(0x3218), 0x58 },
++	{ CCI_REG8(0x321A), 0x68 },
++	{ CCI_REG8(0x321B), 0x60 },
++	{ CCI_REG8(0x3238), 0x03 },
++	{ CCI_REG8(0x3239), 0x03 },
++	{ CCI_REG8(0x323A), 0x05 },
++	{ CCI_REG8(0x323B), 0x06 },
++	{ CCI_REG8(0x3243), 0x03 },
++	{ CCI_REG8(0x3244), 0x08 },
++	{ CCI_REG8(0x3245), 0x01 },
++	{ CCI_REG8(0x3307), 0x19 },
++	{ CCI_REG8(0x3308), 0x19 },
++	{ CCI_REG8(0x3320), 0x01 },
++	{ CCI_REG8(0x3326), 0x15 },
++	{ CCI_REG8(0x3327), 0x0D },
++	{ CCI_REG8(0x3328), 0x01 },
++	{ CCI_REG8(0x3380), 0x01 },
++	{ CCI_REG8(0x339E), 0x07 },
++	{ CCI_REG8(0x3424), 0x00 },
++	{ CCI_REG8(0x343C), 0x01 },
++	{ CCI_REG8(0x3398), 0x04 },
++	{ CCI_REG8(0x343A), 0x10 },
++	{ CCI_REG8(0x339A), 0x22 },
++	{ CCI_REG8(0x33B4), 0x00 },
++	{ CCI_REG8(0x3393), 0x01 },
++	{ CCI_REG8(0x33B3), 0x6E },
++	{ CCI_REG8(0x3433), 0x06 },
++	{ CCI_REG8(0x3433), 0x00 },
++	{ CCI_REG8(0x33B3), 0x00 },
++	{ CCI_REG8(0x3393), 0x03 },
++	{ CCI_REG8(0x33B4), 0x03 },
++	{ CCI_REG8(0x343A), 0x00 },
++	{ CCI_REG8(0x339A), 0x00 },
++	{ CCI_REG8(0x3398), 0x00 }
++};
++
++static const struct cci_reg_sequence t4ka3_pre_mode_set_regs[] = {
++	{ CCI_REG8(0x0112), 0x0A },
++	{ CCI_REG8(0x0113), 0x0A },
++	{ CCI_REG8(0x0114), 0x03 },
++	{ CCI_REG8(0x4136), 0x13 },
++	{ CCI_REG8(0x4137), 0x33 },
++	{ CCI_REG8(0x0820), 0x0A },
++	{ CCI_REG8(0x0821), 0x0D },
++	{ CCI_REG8(0x0822), 0x00 },
++	{ CCI_REG8(0x0823), 0x00 },
++	{ CCI_REG8(0x0301), 0x0A },
++	{ CCI_REG8(0x0303), 0x01 },
++	{ CCI_REG8(0x0305), 0x04 },
++	{ CCI_REG8(0x0306), 0x02 },
++	{ CCI_REG8(0x0307), 0x18 },
++	{ CCI_REG8(0x030B), 0x01 },
++};
++
++static const struct cci_reg_sequence t4ka3_post_mode_set_regs[] = {
++	{ CCI_REG8(0x0902), 0x00 },
++	{ CCI_REG8(0x4220), 0x00 },
++	{ CCI_REG8(0x4222), 0x01 },
++	{ CCI_REG8(0x3380), 0x01 },
++	{ CCI_REG8(0x3090), 0x88 },
++	{ CCI_REG8(0x3394), 0x20 },
++	{ CCI_REG8(0x3090), 0x08 },
++	{ CCI_REG8(0x3394), 0x10 }
++};
++
++static const s64 link_freq_menu_items[] = {
++	T4KA3_LINK_FREQ,
++};
++
++/* T4KA3 default GRBG */
++/*
++ * Index is (hflip << 1) | vflip. The module outputs GRBG with no flip, which
++ * matches what the OEM driver reports for this sensor; the other three entries
++ * follow from bouncing the 2x2 tile.
++ */
++static const int t4ka3_hv_flip_bayer_order[] = {
++	MEDIA_BUS_FMT_SGRBG10_1X10,	/* no flip	*/
++	MEDIA_BUS_FMT_SBGGR10_1X10,	/* vflip	*/
++	MEDIA_BUS_FMT_SRGGB10_1X10,	/* hflip	*/
++	MEDIA_BUS_FMT_SGBRG10_1X10,	/* hflip + vflip */
++};
++
++static const struct v4l2_rect t4ka3_default_crop = {
++	.left = T4KA3_ACTIVE_START_LEFT,
++	.top = T4KA3_ACTIVE_START_TOP,
++	.width = T4KA3_ACTIVE_WIDTH,
++	.height = T4KA3_ACTIVE_HEIGHT,
++};
++
++static void t4ka3_set_bayer_order(struct t4ka3_data *sensor,
++				  struct v4l2_mbus_framefmt *fmt)
++{
++	unsigned int hv_flip = 0;
++
++	if (sensor->ctrls.vflip && sensor->ctrls.vflip->val)
++		hv_flip += 1;
++
++	if (sensor->ctrls.hflip && sensor->ctrls.hflip->val)
++		hv_flip += 2;
++
++	fmt->code = t4ka3_hv_flip_bayer_order[hv_flip];
++}
++
++static int t4ka3_update_exposure_range(struct t4ka3_data *sensor,
++				       struct v4l2_mbus_framefmt *fmt)
++{
++	int exp_max = fmt->height + sensor->ctrls.vblank->val -
++		      T4KA3_COARSE_INTEGRATION_TIME_MARGIN;
++
++	return __v4l2_ctrl_modify_range(sensor->ctrls.exposure, 0, exp_max,
++					1, exp_max);
++}
++
++static void t4ka3_fill_format(struct t4ka3_data *sensor,
++			      struct v4l2_mbus_framefmt *fmt,
++			      unsigned int width, unsigned int height)
++{
++	memset(fmt, 0, sizeof(*fmt));
++	fmt->width = width;
++	fmt->height = height;
++	fmt->field = V4L2_FIELD_NONE;
++	fmt->colorspace = V4L2_COLORSPACE_RAW;
++	t4ka3_set_bayer_order(sensor, fmt);
++}
++
++static void t4ka3_calc_mode(struct t4ka3_data *sensor,
++			    struct v4l2_mbus_framefmt *fmt,
++			    struct v4l2_rect *crop)
++{
++	int width;
++	int height;
++	int binning;
++
++	width = fmt->width;
++	height = fmt->height;
++
++	if (width <= (crop->width / 2) && height <= (crop->height / 2))
++		binning = 2;
++	else
++		binning = 1;
++
++	width *= binning;
++	height *= binning;
++
++	sensor->mode.binning = binning;
++	sensor->mode.win_x = (crop->left + (crop->width - width) / 2) & ~1;
++	sensor->mode.win_y = (crop->top + (crop->height - height) / 2) & ~1;
++	/*
++	 * t4ka3's window is done after binning, but must still be a
++	 * multiple of 2 ?
++	 * Round up to avoid top 2 black lines in 1640x1230 (quarter res) case.
++	 */
++	sensor->mode.win_x = DIV_ROUND_UP(sensor->mode.win_x, binning);
++	sensor->mode.win_y = DIV_ROUND_UP(sensor->mode.win_y, binning);
++}
++
++static void t4ka3_get_vblank_limits(struct t4ka3_data *sensor,
++				    struct v4l2_subdev_state *state,
++				    int *min, int *max, int *def)
++{
++	struct v4l2_mbus_framefmt *fmt = v4l2_subdev_get_try_format(&sensor->sd, state, 0);
++
++	*min = T4KA3_MIN_VBLANK + (sensor->mode.binning - 1) * fmt->height;
++	*max = T4KA3_MAX_VBLANK - fmt->height;
++	*def = T4KA3_LINES_PER_FRAME_30FPS - fmt->height;
++}
++
++static int t4ka3_set_pad_format(struct v4l2_subdev *sd,
++				struct v4l2_subdev_state *sd_state,
++				struct v4l2_subdev_format *format)
++{
++	struct t4ka3_data *sensor = to_t4ka3_sensor(sd);
++	struct v4l2_mbus_framefmt *fmt = &format->format;
++	struct v4l2_rect *crop =
++		v4l2_subdev_get_try_crop(sd, sd_state, format->pad);
++	unsigned int width, height;
++	int min, max, def, ret = 0;
++
++	/* Limit set_fmt max size to crop width / height */
++	width = clamp_val(ALIGN(format->format.width, 2),
++			  T4KA3_MIN_CROP_WIDTH, crop->width);
++	height = clamp_val(ALIGN(format->format.height, 2),
++			   T4KA3_MIN_CROP_HEIGHT, crop->height);
++	t4ka3_fill_format(sensor, &format->format, width, height);
++
++	if (format->which == V4L2_SUBDEV_FORMAT_ACTIVE && sensor->streaming)
++		return -EBUSY;
++
++	*v4l2_subdev_get_try_format(sd, sd_state, 0) = format->format;
++
++	if (format->which == V4L2_SUBDEV_FORMAT_TRY)
++		return 0;
++
++	t4ka3_calc_mode(sensor, fmt, crop);
++
++	/* vblank range is height dependent adjust and reset to default */
++	t4ka3_get_vblank_limits(sensor, sd_state, &min, &max, &def);
++	ret = __v4l2_ctrl_modify_range(sensor->ctrls.vblank, min, max, 1, def);
++	if (ret)
++		return ret;
++
++	ret = __v4l2_ctrl_s_ctrl(sensor->ctrls.vblank, def);
++	if (ret)
++		return ret;
++
++	def = T4KA3_PIXELS_PER_LINE - fmt->width;
++	ret = __v4l2_ctrl_modify_range(sensor->ctrls.hblank, def, def, 1, def);
++	if (ret)
++		return ret;
++
++	return  __v4l2_ctrl_s_ctrl(sensor->ctrls.hblank, def);
++}
++
++/* Horizontal or vertically flip the image */
++static int t4ka3_update_flip(struct v4l2_subdev *sd,
++			     struct v4l2_mbus_framefmt *fmt,
++			     int value, u8 flip_bit)
++{
++	struct t4ka3_data *sensor = to_t4ka3_sensor(sd);
++	int ret;
++	u64 val;
++
++	if (sensor->streaming)
++		return -EBUSY;
++
++	val = value ? flip_bit : 0;
++
++	ret = cci_update_bits(sensor->regmap, T4KA3_REG_IMG_ORIENTATION,
++			      flip_bit, val, NULL);
++	if (ret)
++		return ret;
++
++	t4ka3_set_bayer_order(sensor, fmt);
++
++	return 0;
++}
++
++static int t4ka3_test_pattern(struct t4ka3_data *sensor, s32 value)
++{
++	return cci_write(sensor->regmap, T4KA3_REG_TEST_PATTERN_MODE,
++			 value, NULL);
++}
++
++static int t4ka3_detect(struct t4ka3_data *sensor, u16 *id)
++{
++	struct i2c_client *client = v4l2_get_subdevdata(&sensor->sd);
++	struct i2c_adapter *adapter = client->adapter;
++	u64 high, low;
++	int ret = 0;
++
++	/* i2c check */
++	if (!i2c_check_functionality(adapter, I2C_FUNC_I2C))
++		return -ENODEV;
++
++	/* check sensor chip ID	 */
++	cci_read(sensor->regmap, T4KA3_REG_PRODUCT_ID_HIGH, &high, &ret);
++	cci_read(sensor->regmap, T4KA3_REG_PRODUCT_ID_LOW, &low, &ret);
++	if (ret)
++		return ret;
++
++	*id = (((u8)high) << 8) | (u8)low;
++	if (*id != T4KA3_PRODUCT_ID) {
++		dev_err(sensor->dev, "main sensor t4ka3 ID error\n");
++		return -ENODEV;
++	}
++
++	return 0;
++}
++
++static int t4ka3_s_ctrl(struct v4l2_ctrl *ctrl)
++{
++	struct t4ka3_data *sensor = ctrl_to_t4ka3(ctrl);
++	struct v4l2_subdev_state *state =
++			v4l2_subdev_get_locked_active_state(&sensor->sd);
++	struct v4l2_mbus_framefmt *fmt =
++			v4l2_subdev_get_try_format(&sensor->sd, state, 0);
++	int ret;
++
++	/* Update exposure range on vblank changes */
++	if (ctrl->id == V4L2_CID_VBLANK) {
++		ret = t4ka3_update_exposure_range(sensor, fmt);
++		if (ret)
++			return ret;
++	}
++
++	/* Only apply changes to the controls if the device is powered up */
++	if (!pm_runtime_get_if_in_use(sensor->sd.dev))
++		return 0;
++
++	switch (ctrl->id) {
++	case V4L2_CID_TEST_PATTERN:
++		ret = t4ka3_test_pattern(sensor, ctrl->val);
++		break;
++	case V4L2_CID_VFLIP:
++		ret = t4ka3_update_flip(&sensor->sd, fmt,
++					ctrl->val, T4KA3_VFLIP_BIT);
++		break;
++	case V4L2_CID_HFLIP:
++		ret = t4ka3_update_flip(&sensor->sd, fmt,
++					ctrl->val, T4KA3_HFLIP_BIT);
++		break;
++	case V4L2_CID_VBLANK:
++		ret = cci_write(sensor->regmap, T4KA3_REG_FRAME_LENGTH_LINES,
++				fmt->height + ctrl->val, NULL);
++		break;
++	case V4L2_CID_EXPOSURE:
++		ret = cci_write(sensor->regmap,
++				T4KA3_REG_COARSE_INTEGRATION_TIME,
++				ctrl->val, NULL);
++		break;
++	case V4L2_CID_ANALOGUE_GAIN:
++		ret = cci_write(sensor->regmap, T4KA3_REG_GLOBAL_GAIN,
++				ctrl->val, NULL);
++		break;
++	default:
++		ret = -EINVAL;
++		break;
++	}
++
++	pm_runtime_put(sensor->sd.dev);
++
++	return ret;
++}
++
++static int t4ka3_set_mode(struct t4ka3_data *sensor,
++			  struct v4l2_subdev_state *state)
++{
++	struct v4l2_mbus_framefmt *fmt = v4l2_subdev_get_try_format(&sensor->sd, state, 0);
++	int ret = 0;
++
++	cci_write(sensor->regmap, T4KA3_REG_HORZ_OUTPUT_SIZE, fmt->width, &ret);
++	/* Write mode-height - 2 otherwise things don't work, hw-bug ? */
++	cci_write(sensor->regmap, T4KA3_REG_VERT_OUTPUT_SIZE,
++		  fmt->height - 2, &ret);
++
++	cci_write(sensor->regmap, T4KA3_REG_PIXELS_PER_LINE,
++		  T4KA3_PIXELS_PER_LINE, &ret);
++	/* Always use the full sensor, using window to crop */
++	cci_write(sensor->regmap, T4KA3_REG_HORZ_START, 0, &ret);
++	cci_write(sensor->regmap, T4KA3_REG_VERT_START, 0, &ret);
++	cci_write(sensor->regmap, T4KA3_REG_HORZ_END,
++		  T4KA3_NATIVE_WIDTH - 1, &ret);
++	cci_write(sensor->regmap, T4KA3_REG_VERT_END,
++		  T4KA3_NATIVE_HEIGHT - 1, &ret);
++	/* Set window */
++	cci_write(sensor->regmap, T4KA3_REG_WIN_START_X,
++		  sensor->mode.win_x, &ret);
++	cci_write(sensor->regmap, T4KA3_REG_WIN_START_Y,
++		  sensor->mode.win_y, &ret);
++	cci_write(sensor->regmap, T4KA3_REG_WIN_WIDTH, fmt->width, &ret);
++	cci_write(sensor->regmap, T4KA3_REG_WIN_HEIGHT, fmt->height, &ret);
++	/* Write 1 to unknown register 0x0900 */
++	cci_write(sensor->regmap, T4KA3_REG_0900, 1, &ret);
++	cci_write(sensor->regmap, T4KA3_REG_BINNING,
++		  T4KA3_BINNING_VAL(sensor->mode.binning), &ret);
++
++	return ret;
++}
++
++static int t4ka3_enable_stream(struct v4l2_subdev *sd,
++			       struct v4l2_subdev_state *state,
++			       u32 pad, u64 streams_mask)
++{
++	struct t4ka3_data *sensor = to_t4ka3_sensor(sd);
++	int ret;
++
++	ret = pm_runtime_get_sync(sensor->sd.dev);
++	if (ret < 0) {
++		dev_err(sensor->dev, "power-up err.\n");
++		goto error_powerdown;
++	}
++
++	cci_multi_reg_write(sensor->regmap, t4ka3_init_config,
++			    ARRAY_SIZE(t4ka3_init_config), &ret);
++	/* enable group hold */
++	cci_write(sensor->regmap, T4KA3_REG_PARAM_HOLD, 1, &ret);
++	cci_multi_reg_write(sensor->regmap, t4ka3_pre_mode_set_regs,
++			    ARRAY_SIZE(t4ka3_pre_mode_set_regs), &ret);
++	if (ret)
++		goto error_powerdown;
++
++	ret = t4ka3_set_mode(sensor, state);
++	if (ret)
++		goto error_powerdown;
++
++	ret = cci_multi_reg_write(sensor->regmap, t4ka3_post_mode_set_regs,
++				  ARRAY_SIZE(t4ka3_post_mode_set_regs), NULL);
++	if (ret)
++		goto error_powerdown;
++
++	/* Restore value of all ctrls */
++	ret = __v4l2_ctrl_handler_setup(&sensor->ctrls.handler);
++	if (ret)
++		goto error_powerdown;
++
++	/* disable group hold */
++	cci_write(sensor->regmap, T4KA3_REG_PARAM_HOLD, 0, &ret);
++	cci_write(sensor->regmap, T4KA3_REG_STREAM, 1, &ret);
++	if (ret)
++		goto error_powerdown;
++
++	sensor->streaming = 1;
++
++	return ret;
++
++error_powerdown:
++	pm_runtime_put(sensor->sd.dev);
++
++	return ret;
++}
++
++static int t4ka3_disable_stream(struct v4l2_subdev *sd,
++				struct v4l2_subdev_state *state,
++				u32 pad, u64 streams_mask)
++{
++	struct t4ka3_data *sensor = to_t4ka3_sensor(sd);
++	int ret;
++
++	ret = cci_write(sensor->regmap, T4KA3_REG_STREAM, 0, NULL);
++	pm_runtime_put(sensor->sd.dev);
++	sensor->streaming = 0;
++
++	if (ret)
++		dev_err(sensor->dev,
++			"failed to disable stream with return value: %d\n",
++			ret);
++
++	return 0;
++}
++
++static int t4ka3_get_selection(struct v4l2_subdev *sd,
++			       struct v4l2_subdev_state *state,
++			       struct v4l2_subdev_selection *sel)
++{
++	switch (sel->target) {
++	case V4L2_SEL_TGT_CROP:
++		sel->r = *v4l2_subdev_get_try_crop(sd, state, sel->pad);
++		break;
++	case V4L2_SEL_TGT_NATIVE_SIZE:
++	case V4L2_SEL_TGT_CROP_BOUNDS:
++		sel->r.top = 0;
++		sel->r.left = 0;
++		sel->r.width = T4KA3_NATIVE_WIDTH;
++		sel->r.height = T4KA3_NATIVE_HEIGHT;
++		break;
++	case V4L2_SEL_TGT_CROP_DEFAULT:
++		sel->r = t4ka3_default_crop;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
++static int t4ka3_set_selection(struct v4l2_subdev *sd,
++			       struct v4l2_subdev_state *state,
++			       struct v4l2_subdev_selection *sel)
++{
++	struct t4ka3_data *sensor = to_t4ka3_sensor(sd);
++	struct v4l2_mbus_framefmt *format;
++	struct v4l2_rect *crop;
++	struct v4l2_rect rect;
++
++	if (sel->target != V4L2_SEL_TGT_CROP)
++		return -EINVAL;
++
++	/*
++	 * Clamp the boundaries of the crop rectangle to the size of the sensor
++	 * pixel array. Align to multiples of 2 to ensure Bayer pattern isn't
++	 * disrupted.
++	 */
++	rect.left = clamp_val(ALIGN(sel->r.left, 2),
++			      T4KA3_NATIVE_START_LEFT, T4KA3_NATIVE_WIDTH);
++	rect.top = clamp_val(ALIGN(sel->r.top, 2),
++			     T4KA3_NATIVE_START_TOP, T4KA3_NATIVE_HEIGHT);
++	rect.width = clamp_val(ALIGN(sel->r.width, 2), T4KA3_MIN_CROP_WIDTH,
++			       T4KA3_NATIVE_WIDTH - rect.left);
++	rect.height = clamp_val(ALIGN(sel->r.height, 2), T4KA3_MIN_CROP_HEIGHT,
++				T4KA3_NATIVE_HEIGHT - rect.top);
++
++	crop = v4l2_subdev_get_try_crop(sd, state, sel->pad);
++
++	if (rect.width != crop->width || rect.height != crop->height) {
++		/*
++		 * Reset the output image size if the crop rectangle size has
++		 * been modified.
++		 */
++		format = v4l2_subdev_get_try_format(sd, state, sel->pad);
++		format->width = rect.width;
++		format->height = rect.height;
++		if (sel->which == V4L2_SUBDEV_FORMAT_ACTIVE)
++			t4ka3_calc_mode(sensor, format, crop);
++	}
++
++	sel->r = *crop = rect;
++
++	return 0;
++}
++
++static int
++t4ka3_enum_mbus_code(struct v4l2_subdev *sd,
++		     struct v4l2_subdev_state *sd_state,
++		     struct v4l2_subdev_mbus_code_enum *code)
++{
++	if (code->index)
++		return -EINVAL;
++
++	code->code = MEDIA_BUS_FMT_SGRBG10_1X10;
++
++	return 0;
++}
++
++static int t4ka3_enum_frame_size(struct v4l2_subdev *sd,
++				 struct v4l2_subdev_state *sd_state,
++				 struct v4l2_subdev_frame_size_enum *fse)
++{
++	struct v4l2_rect *crop;
++
++	if (fse->index >= T4KA3_FRAME_SIZES)
++		return -EINVAL;
++
++	crop = v4l2_subdev_get_try_crop(sd, sd_state, fse->pad);
++
++	fse->min_width = crop->width / (fse->index + 1);
++	fse->min_height = crop->height / (fse->index + 1);
++	fse->max_width = fse->min_width;
++	fse->max_height = fse->min_height;
++
++	return 0;
++}
++
++/*
++ * Map the firmware-provided link frequencies to the driver's supported set.
++ * Upstream gained v4l2_link_freq_to_bitmap() in v6.7; keep a local copy so
++ * this driver builds on older kernels.
++ */
++static int t4ka3_link_freq_to_bitmap(struct device *dev,
++				     const u64 *fw_link_freqs,
++				     unsigned int num_of_fw_link_freqs,
++				     const s64 *driver_link_freqs,
++				     unsigned int num_of_driver_link_freqs,
++				     unsigned long *bitmap)
++{
++	unsigned int i;
++
++	*bitmap = 0;
++
++	if (!num_of_fw_link_freqs) {
++		dev_err(dev, "no link frequencies in firmware\n");
++		return -ENODATA;
++	}
++
++	for (i = 0; i < num_of_fw_link_freqs; i++) {
++		unsigned int j;
++
++		for (j = 0; j < num_of_driver_link_freqs; j++) {
++			if (fw_link_freqs[i] != driver_link_freqs[j])
++				continue;
++
++			dev_dbg(dev, "enabling link frequency %lld Hz\n",
++				driver_link_freqs[j]);
++			*bitmap |= BIT(j);
++			break;
++		}
++	}
++
++	if (!*bitmap) {
++		dev_err(dev, "no matching link frequencies found\n");
++		return -ENOENT;
++	}
++
++	return 0;
++}
++
++static int t4ka3_check_hwcfg(struct t4ka3_data *sensor)
++{
++	struct fwnode_handle *fwnode = dev_fwnode(sensor->dev);
++	struct v4l2_fwnode_endpoint bus_cfg = {
++		.bus_type = V4L2_MBUS_CSI2_DPHY,
++	};
++	struct fwnode_handle *endpoint;
++	unsigned long link_freq_bitmap;
++	int ret;
++
++	endpoint = fwnode_graph_get_next_endpoint(fwnode, NULL);
++
++	ret = v4l2_fwnode_endpoint_alloc_parse(endpoint, &bus_cfg);
++	fwnode_handle_put(endpoint);
++	if (ret)
++		return ret;
++
++	ret = t4ka3_link_freq_to_bitmap(sensor->dev, bus_cfg.link_frequencies,
++				       bus_cfg.nr_of_link_frequencies,
++				       link_freq_menu_items,
++				       ARRAY_SIZE(link_freq_menu_items),
++				       &link_freq_bitmap);
++
++	/*
++	 * The ACPI fwnode carries no link-frequencies; they are supplied by the
++	 * software node that the CSI-2 bridge creates when the ISP driver
++	 * probes. The sensor may probe before that happens, so defer and let
++	 * the deferred-probe machinery retry.
++	 */
++	if (ret == -ENODATA)
++		ret = -EPROBE_DEFER;
++	if (ret < 0)
++		goto out_free_bus_cfg;
++
++	sensor->link_freq_index = ffs(link_freq_bitmap) - 1;
++
++	/* 4 MIPI lanes */
++	if (bus_cfg.bus.mipi_csi2.num_data_lanes != 4) {
++		ret = dev_err_probe(sensor->dev, -EINVAL,
++				    "number of CSI2 data lanes %u is not supported\n",
++				    bus_cfg.bus.mipi_csi2.num_data_lanes);
++		goto out_free_bus_cfg;
++	}
++
++	sensor->mipi_lanes = bus_cfg.bus.mipi_csi2.num_data_lanes;
++
++out_free_bus_cfg:
++	v4l2_fwnode_endpoint_free(&bus_cfg);
++
++	return ret;
++}
++
++static int t4ka3_init_state(struct v4l2_subdev *sd,
++			    struct v4l2_subdev_state *sd_state)
++{
++	struct t4ka3_data *sensor = to_t4ka3_sensor(sd);
++
++	*v4l2_subdev_get_try_crop(sd, sd_state, 0) = t4ka3_default_crop;
++
++	t4ka3_fill_format(sensor, v4l2_subdev_get_try_format(sd, sd_state, 0),
++			  T4KA3_ACTIVE_WIDTH, T4KA3_ACTIVE_HEIGHT);
++	return 0;
++}
++
++static const struct v4l2_ctrl_ops t4ka3_ctrl_ops = {
++	.s_ctrl = t4ka3_s_ctrl,
++};
++
++static const struct v4l2_subdev_video_ops t4ka3_video_ops = {
++	.s_stream = v4l2_subdev_s_stream_helper,
++};
++
++static const struct v4l2_subdev_pad_ops t4ka3_pad_ops = {
++	.init_cfg = t4ka3_init_state,
++	.enum_mbus_code = t4ka3_enum_mbus_code,
++	.enum_frame_size = t4ka3_enum_frame_size,
++	.get_fmt = v4l2_subdev_get_fmt,
++	.set_fmt = t4ka3_set_pad_format,
++	.get_selection = t4ka3_get_selection,
++	.set_selection = t4ka3_set_selection,
++	.enable_streams = t4ka3_enable_stream,
++	.disable_streams = t4ka3_disable_stream,
++};
++
++static const struct v4l2_subdev_ops t4ka3_ops = {
++	.video = &t4ka3_video_ops,
++	.pad = &t4ka3_pad_ops,
++};
++
++static const struct v4l2_subdev_internal_ops t4ka3_internal_ops = {
++};
++
++static int t4ka3_init_controls(struct t4ka3_data *sensor)
++{
++	const struct v4l2_ctrl_ops *ops = &t4ka3_ctrl_ops;
++	struct t4ka3_ctrls *ctrls = &sensor->ctrls;
++	struct v4l2_subdev_state *state;
++	struct v4l2_mbus_framefmt *fmt;
++	struct v4l2_rect *crop;
++	struct v4l2_ctrl_handler *hdl = &ctrls->handler;
++	struct v4l2_fwnode_device_properties props;
++	int ret, min, max, def;
++	static const char * const test_pattern_menu[] = {
++		"Disabled",
++		"Solid White",
++		"Color Bars",
++		"Gradient",
++		"Random Data",
++	};
++
++	v4l2_ctrl_handler_init(hdl, 11);
++
++	hdl->lock = &sensor->lock;
++
++	ctrls->vflip = v4l2_ctrl_new_std(hdl, ops, V4L2_CID_VFLIP, 0, 1, 1, 0);
++	ctrls->hflip = v4l2_ctrl_new_std(hdl, ops, V4L2_CID_HFLIP, 0, 1, 1, 0);
++
++	ctrls->test_pattern =
++		v4l2_ctrl_new_std_menu_items(hdl, ops,
++					     V4L2_CID_TEST_PATTERN,
++					     ARRAY_SIZE(test_pattern_menu) - 1,
++					     0, 0, test_pattern_menu);
++	ctrls->link_freq = v4l2_ctrl_new_int_menu(hdl, NULL,
++						  V4L2_CID_LINK_FREQ,
++						  0, 0, link_freq_menu_items);
++	ctrls->pixel_rate = v4l2_ctrl_new_std(hdl, NULL, V4L2_CID_PIXEL_RATE,
++					      0, T4KA3_PIXEL_RATE,
++					      1, T4KA3_PIXEL_RATE);
++
++	state = v4l2_subdev_lock_and_get_active_state(&sensor->sd);
++	fmt = v4l2_subdev_get_try_format(&sensor->sd, state, 0);
++	crop = v4l2_subdev_get_try_crop(&sensor->sd, state, 0);
++
++	t4ka3_calc_mode(sensor, fmt, crop);
++	t4ka3_get_vblank_limits(sensor, state, &min, &max, &def);
++
++	v4l2_subdev_unlock_state(state);
++
++	ctrls->vblank = v4l2_ctrl_new_std(hdl, ops, V4L2_CID_VBLANK,
++					  min, max, 1, def);
++
++	def = T4KA3_PIXELS_PER_LINE - T4KA3_ACTIVE_WIDTH;
++	ctrls->hblank = v4l2_ctrl_new_std(hdl, ops, V4L2_CID_HBLANK,
++					  def, def, 1, def);
++
++	max = T4KA3_LINES_PER_FRAME_30FPS -
++	      T4KA3_COARSE_INTEGRATION_TIME_MARGIN;
++	ctrls->exposure = v4l2_ctrl_new_std(hdl, ops, V4L2_CID_EXPOSURE,
++					    0, max, 1, max);
++
++	ctrls->gain = v4l2_ctrl_new_std(hdl, ops, V4L2_CID_ANALOGUE_GAIN,
++					T4KA3_MIN_GLOBAL_GAIN_SUPPORTED,
++					T4KA3_MAX_GLOBAL_GAIN_SUPPORTED,
++					1, T4KA3_MIN_GLOBAL_GAIN_SUPPORTED);
++
++	ret = v4l2_fwnode_device_parse(sensor->dev, &props);
++	if (ret)
++		return ret;
++
++	v4l2_ctrl_new_fwnode_properties(hdl, ops, &props);
++
++	if (hdl->error)
++		return hdl->error;
++
++	ctrls->vflip->flags |= V4L2_CTRL_FLAG_MODIFY_LAYOUT;
++	ctrls->hflip->flags |= V4L2_CTRL_FLAG_MODIFY_LAYOUT;
++	ctrls->link_freq->flags |= V4L2_CTRL_FLAG_READ_ONLY;
++	ctrls->hblank->flags |= V4L2_CTRL_FLAG_READ_ONLY;
++
++	sensor->sd.ctrl_handler = hdl;
++
++	return 0;
++}
++
++static int t4ka3_pm_suspend(struct device *dev)
++{
++	struct t4ka3_data *sensor = dev_get_drvdata(dev);
++
++	gpiod_set_value_cansleep(sensor->powerdown_gpio, 1);
++	gpiod_set_value_cansleep(sensor->reset_gpio, 1);
++
++	return 0;
++}
++
++static int t4ka3_pm_resume(struct device *dev)
++{
++	struct t4ka3_data *sensor = dev_get_drvdata(dev);
++	u16 sensor_id;
++	int ret;
++
++	usleep_range(5000, 6000);
++
++	gpiod_set_value_cansleep(sensor->powerdown_gpio, 0);
++	gpiod_set_value_cansleep(sensor->reset_gpio, 0);
++
++	/* waiting for the sensor after powering up */
++	fsleep(20000);
++
++	ret = t4ka3_detect(sensor, &sensor_id);
++	if (ret) {
++		dev_err(sensor->dev, "sensor detect failed\n");
++		gpiod_set_value_cansleep(sensor->powerdown_gpio, 1);
++		gpiod_set_value_cansleep(sensor->reset_gpio, 1);
++
++		return ret;
++	}
++
++	return 0;
++}
++
++static DEFINE_RUNTIME_DEV_PM_OPS(t4ka3_pm_ops, t4ka3_pm_suspend,
++				 t4ka3_pm_resume, NULL);
++
++static void t4ka3_remove(struct i2c_client *client)
++{
++	struct v4l2_subdev *sd = i2c_get_clientdata(client);
++	struct t4ka3_data *sensor = to_t4ka3_sensor(sd);
++
++	v4l2_async_unregister_subdev(&sensor->sd);
++	v4l2_ctrl_handler_free(&sensor->ctrls.handler);
++	v4l2_subdev_cleanup(sd);
++	media_entity_cleanup(&sensor->sd.entity);
++
++	/*
++	 * Disable runtime PM. In case runtime PM is disabled in the kernel,
++	 * make sure to turn power off manually.
++	 */
++	pm_runtime_disable(&client->dev);
++	if (!pm_runtime_status_suspended(&client->dev))
++		t4ka3_pm_suspend(&client->dev);
++	pm_runtime_set_suspended(&client->dev);
++}
++
++static int t4ka3_probe(struct i2c_client *client)
++{
++	struct t4ka3_data *sensor;
++	int ret;
++
++	/* allocate sensor device & init sub device */
++	sensor = devm_kzalloc(&client->dev, sizeof(*sensor), GFP_KERNEL);
++	if (!sensor)
++		return -ENOMEM;
++
++	sensor->dev = &client->dev;
++
++	ret = t4ka3_check_hwcfg(sensor);
++	if (ret)
++		return ret;
++
++	mutex_init(&sensor->lock);
++
++	v4l2_i2c_subdev_init(&sensor->sd, client, &t4ka3_ops);
++	sensor->sd.internal_ops = &t4ka3_internal_ops;
++
++	sensor->powerdown_gpio = devm_gpiod_get(&client->dev, "powerdown",
++						GPIOD_OUT_HIGH);
++	if (IS_ERR(sensor->powerdown_gpio))
++		return dev_err_probe(&client->dev,
++				     PTR_ERR(sensor->powerdown_gpio),
++				     "getting powerdown GPIO\n");
++
++	sensor->reset_gpio = devm_gpiod_get_optional(&client->dev, "reset",
++						     GPIOD_OUT_HIGH);
++	if (IS_ERR(sensor->reset_gpio))
++		return dev_err_probe(&client->dev, PTR_ERR(sensor->reset_gpio),
++				     "getting reset GPIO\n");
++
++	sensor->regmap = devm_cci_regmap_init_i2c(client, 16);
++	if (IS_ERR(sensor->regmap))
++		return PTR_ERR(sensor->regmap);
++
++	ret = t4ka3_pm_resume(sensor->dev);
++	if (ret)
++		return ret;
++
++	pm_runtime_set_active(&client->dev);
++	pm_runtime_enable(&client->dev);
++
++	sensor->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
++	sensor->pad.flags = MEDIA_PAD_FL_SOURCE;
++	sensor->sd.entity.function = MEDIA_ENT_F_CAM_SENSOR;
++
++	ret = media_entity_pads_init(&sensor->sd.entity, 1, &sensor->pad);
++	if (ret)
++		goto err_pm_disable;
++
++	sensor->sd.state_lock = sensor->ctrls.handler.lock;
++	ret = v4l2_subdev_init_finalize(&sensor->sd);
++	if (ret < 0) {
++		dev_err(&client->dev, "failed to init subdev: %d", ret);
++		goto err_media_entity;
++	}
++
++	ret = t4ka3_init_controls(sensor);
++	if (ret)
++		goto err_controls;
++
++	ret = v4l2_async_register_subdev_sensor(&sensor->sd);
++	if (ret)
++		goto err_controls;
++
++	pm_runtime_set_autosuspend_delay(&client->dev, 1000);
++	pm_runtime_idle(&client->dev);
++
++	return 0;
++
++err_controls:
++	v4l2_ctrl_handler_free(&sensor->ctrls.handler);
++	v4l2_subdev_cleanup(&sensor->sd);
++
++err_media_entity:
++	media_entity_cleanup(&sensor->sd.entity);
++
++err_pm_disable:
++	pm_runtime_disable(&client->dev);
++	pm_runtime_put_noidle(&client->dev);
++	t4ka3_pm_suspend(&client->dev);
++
++	return ret;
++}
++
++static const struct acpi_device_id t4ka3_acpi_match[] = {
++	{ "XMCC0003" },
++	{}
++};
++MODULE_DEVICE_TABLE(acpi, t4ka3_acpi_match);
++
++static struct i2c_driver t4ka3_driver = {
++	.driver = {
++		.name = "t4ka3",
++		.acpi_match_table = ACPI_PTR(t4ka3_acpi_match),
++		.pm = pm_sleep_ptr(&t4ka3_pm_ops),
++	},
++	.probe = t4ka3_probe,
++	.remove = t4ka3_remove,
++};
++module_i2c_driver(t4ka3_driver)
++
++MODULE_DESCRIPTION("A low-level driver for T4KA3 sensor");
++MODULE_AUTHOR("HARVEY LV <harvey.lv@intel.com>");
++MODULE_AUTHOR("Kate Hsuan <hpa@redhat.com>");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/media/pci/intel/ipu-bridge.c b/drivers/media/pci/intel/ipu-bridge.c
+index bd58adb4c..f6911a460 100644
+--- a/drivers/media/pci/intel/ipu-bridge.c
++++ b/drivers/media/pci/intel/ipu-bridge.c
+@@ -62,6 +62,8 @@ static const struct ipu_sensor_config ipu_supported_sensors[] = {
+ 	IPU_SENSOR_CONFIG("OVTIDB10", 1, 560000000),
+ 	/* GalaxyCore GC0310 */
+ 	IPU_SENSOR_CONFIG("INT0310", 0),
++	/* Toshiba T4KA3 */
++	IPU_SENSOR_CONFIG("XMCC0003", 1, 321468000),
+ };
+ 
+ static const struct ipu_property_names prop_names = {
+diff --git a/drivers/staging/media/atomisp/pci/atomisp_cmd.c b/drivers/staging/media/atomisp/pci/atomisp_cmd.c
+index 0803b296e..1dfa364b5 100644
+--- a/drivers/staging/media/atomisp/pci/atomisp_cmd.c
++++ b/drivers/staging/media/atomisp/pci/atomisp_cmd.c
+@@ -3670,12 +3670,17 @@ static void atomisp_fill_pix_format(struct v4l2_pix_format *f,
+ 		f->field = V4L2_FIELD_NONE;
+ 
+ 	/*
+-	 * FIXME: do we need to set this up differently, depending on the
+-	 * sensor or the pipeline?
++	 * The ISP's RGB -> YUV conversion uses the BT.601 coefficients
++	 * (0.299 / 0.587 / 0.114, see ia_css_csc_types.h), and their sum is
++	 * 1.0 so the output spans the full 0-255 range. Advertising Rec.709
++	 * limited range made userspace decode the frame with the wrong matrix
++	 * and the wrong range, which shows up as a green cast and crushed
++	 * blacks.
+ 	 */
+-	f->colorspace = V4L2_COLORSPACE_REC709;
+-	f->ycbcr_enc = V4L2_YCBCR_ENC_709;
++	f->colorspace = V4L2_COLORSPACE_SMPTE170M;
++	f->ycbcr_enc = V4L2_YCBCR_ENC_601;
+ 	f->xfer_func = V4L2_XFER_FUNC_709;
++	f->quantization = V4L2_QUANTIZATION_FULL_RANGE;
+ }
+ 
+ /* Get sensor padding values for the non padded width x height resolution */
+@@ -3808,6 +3813,15 @@ int atomisp_try_fmt(struct atomisp_device *isp, struct v4l2_pix_format *f,
+ 			return -EINVAL;
+ 	}
+ 
++	/*
++	 * The preview pipeline does not support width > 1920. Also limit height
++	 * to avoid sensor drivers still picking a too wide resolution.
++	 */
++	if (asd->run_mode->val == ATOMISP_RUN_MODE_PREVIEW) {
++		f->width = min(f->width, 1920U);
++		f->height = min(f->height, 1440U);
++	}
++
+ 	/*
+ 	 * atomisp_set_fmt() will set the sensor resolution to the requested
+ 	 * resolution + padding. Add padding here and remove it again after
+diff --git a/drivers/staging/media/atomisp/pci/atomisp_csi2_bridge.c b/drivers/staging/media/atomisp/pci/atomisp_csi2_bridge.c
+index 03940c115..b0116386f 100644
+--- a/drivers/staging/media/atomisp/pci/atomisp_csi2_bridge.c
++++ b/drivers/staging/media/atomisp/pci/atomisp_csi2_bridge.c
+@@ -106,6 +106,14 @@ static struct gmin_cfg_var lenovo_ideapad_miix_310_vars[] = {
+ 	{}
+ };
+ 
++static struct gmin_cfg_var xiaomi_mipad2_vars[] = {
++	/* _DSM contains the wrong CsiPort for the front facing OV5693 sensor */
++	{ "INT33BE:00", "CsiPort", "0" },
++	/* _DSM contains the wrong CsiLanes for the back facing T4KA3 sensor */
++	{ "XMCC0003:00", "CsiLanes", "4" },
++	{}
++};
++
+ static const struct dmi_system_id gmin_cfg_dmi_overrides[] = {
+ 	{
+ 		/* Lenovo Ideapad Miix 310 */
+@@ -115,6 +123,14 @@ static const struct dmi_system_id gmin_cfg_dmi_overrides[] = {
+ 		},
+ 		.driver_data = lenovo_ideapad_miix_310_vars,
+ 	},
++	{
++		/* Xiaomi Mipad2 */
++		.matches = {
++			DMI_MATCH(DMI_SYS_VENDOR, "Xiaomi Inc"),
++			DMI_MATCH(DMI_PRODUCT_NAME, "Mipad2"),
++		},
++		.driver_data = xiaomi_mipad2_vars,
++	},
+ 	{}
+ };
+ 
+@@ -521,7 +537,18 @@ static char *atomisp_csi2_get_vcm_type(struct acpi_device *adev)
+ }
+ 
+ static const struct acpi_device_id atomisp_sensor_configs[] = {
+-	ATOMISP_SENSOR_CONFIG("INT33BE", 2, true),	/* OV5693 */
++	/*
++	 * FIXME ov5693 modules have a VCM, but for unknown reasons
++	 * the sensor fails to start streaming when instantiating
++	 * an i2c-client for the VCM, so it is disabled for now.
++	 */
++	ATOMISP_SENSOR_CONFIG("INT33BE", 2, false),	/* OV5693 */
++	/*
++	 * The T4KA3 module carries a DW9761 VCM. Its _CRS resource list has
++	 * the sensor at index 0, the VCM at index 1 (0x0C) and the OTP at
++	 * index 2, which is what ipu_bridge_instantiate_vcm() expects.
++	 */
++	ATOMISP_SENSOR_CONFIG("XMCC0003", 4, true),	/* T4KA3 */
+ 	{}
+ };
+ 
+diff --git a/drivers/staging/media/atomisp/pci/atomisp_ioctl.c b/drivers/staging/media/atomisp/pci/atomisp_ioctl.c
+index d21741565..add3f61ca 100644
+--- a/drivers/staging/media/atomisp/pci/atomisp_ioctl.c
++++ b/drivers/staging/media/atomisp/pci/atomisp_ioctl.c
+@@ -708,6 +708,9 @@ static int atomisp_enum_framesizes_crop_inner(struct atomisp_device *isp,
+ 					      int *valid_sizes)
+ {
+ 	static const struct v4l2_frmsize_discrete frame_sizes[] = {
++		{ 1920, 1440 },
++		{ 1920, 1200 },
++		{ 1920, 1080 },
+ 		{ 1600, 1200 },
+ 		{ 1600, 1080 },
+ 		{ 1600,  900 },
+diff --git a/drivers/staging/media/atomisp/pci/atomisp_v4l2.c b/drivers/staging/media/atomisp/pci/atomisp_v4l2.c
+index 0d0329f5e..45ae0b1e1 100644
+--- a/drivers/staging/media/atomisp/pci/atomisp_v4l2.c
++++ b/drivers/staging/media/atomisp/pci/atomisp_v4l2.c
+@@ -1130,7 +1130,7 @@ atomisp_load_firmware(struct atomisp_device *isp)
+ {
+ 	const struct firmware *fw;
+ 	int rc;
+-	char *fw_path = NULL;
++	const char *fw_path = NULL;
+ 
+ 	if (skip_fwload)
+ 		return NULL;
+@@ -1140,17 +1140,17 @@ atomisp_load_firmware(struct atomisp_device *isp)
+ 	} else {
+ 		if ((isp->media_dev.hw_revision  >> ATOMISP_HW_REVISION_SHIFT)
+ 		    == ATOMISP_HW_REVISION_ISP2401)
+-			fw_path = "shisp_2401a0_v21.bin";
++			fw_path = "intel/ipu/shisp_2401a0_v21.bin";
+ 
+ 		if (isp->media_dev.hw_revision ==
+ 		    ((ATOMISP_HW_REVISION_ISP2401_LEGACY << ATOMISP_HW_REVISION_SHIFT)
+ 		    | ATOMISP_HW_STEPPING_A0))
+-			fw_path = "shisp_2401a0_legacy_v21.bin";
++			fw_path = "intel/ipu/shisp_2401a0_legacy_v21.bin";
+ 
+ 		if (isp->media_dev.hw_revision ==
+ 		    ((ATOMISP_HW_REVISION_ISP2400 << ATOMISP_HW_REVISION_SHIFT)
+ 		    | ATOMISP_HW_STEPPING_B0))
+-			fw_path = "shisp_2400b0_v21.bin";
++			fw_path = "intel/ipu/shisp_2400b0_v21.bin";
+ 	}
+ 
+ 	if (!fw_path) {
+@@ -1160,6 +1160,9 @@ atomisp_load_firmware(struct atomisp_device *isp)
+ 	}
+ 
+ 	rc = request_firmware(&fw, fw_path, isp->dev);
++	/* Fallback to old fw_path without "intel/ipu/" prefix */
++	if (rc)
++		rc = request_firmware(&fw, kbasename(fw_path), isp->dev);
+ 	if (rc) {
+ 		dev_err(isp->dev,
+ 			"atomisp: Error %d while requesting firmware %s\n",
 Subject: media: atomisp: Drop atomisp-ov5693 sensor driver After
  recent improvements to atomisp driver, the atomisp driver now works fine with
  the standard ov5693 driver.
@@ -3242,4 +5006,3 @@ index 5e17eaf8f..000000000
 -#endif
 -- 
 2.53.0
-
