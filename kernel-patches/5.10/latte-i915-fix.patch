@@ -1,101 +1,148 @@
-diff --color -u a/drivers/gpu/drm/i915/display/intel_display.c b/drivers/gpu/drm/i915/display/intel_display.c
---- a/drivers/gpu/drm/i915/display/intel_display.c	2025-04-27 15:25:09.834101149 +0800
-+++ b/drivers/gpu/drm/i915/display/intel_display.c	2025-04-27 15:33:23.685520296 +0800
-@@ -12240,6 +12240,8 @@ int intel_modeset_init_noirq(struct drm_i915_private *i915)
- 	if (ret)
- 		goto cleanup_bios;
+diff --git a/drivers/gpu/drm/i915/display/intel_display_power.h b/drivers/gpu/drm/i915/display/intel_display_power.h
+--- a/drivers/gpu/drm/i915/display/intel_display_power.h
++++ b/drivers/gpu/drm/i915/display/intel_display_power.h
+@@ -194,6 +194,7 @@
  
-+	intel_init_quirks(i915);
-+
- 	/* FIXME: completely on the wrong abstraction layer */
- 	ret = intel_power_domains_init(i915);
- 	if (ret < 0)
-@@ -12274,8 +12276,6 @@ int intel_modeset_init_noirq(struct drm_i915_private *i915)
- 	INIT_WORK(&i915->atomic_helper.free_work,
- 		  intel_atomic_helper_free_state_worker);
+ struct i915_power_well {
+ 	const struct i915_power_well_desc *desc;
++	u64 domains;
+ 	/* power well enable/disable usage count */
+ 	int count;
+ 	/* cached hw enabled state */
+@@ -239,11 +240,11 @@
  
--	intel_init_quirks(i915);
--
- 	intel_fbc_init(i915);
+ #define for_each_power_domain_well(__dev_priv, __power_well, __domain_mask)	\
+ 	for_each_power_well(__dev_priv, __power_well)				\
+-		for_each_if((__power_well)->desc->domains & (__domain_mask))
++		for_each_if((__power_well)->domains & (__domain_mask))
  
- 	return 0;
-diff --color -u a/drivers/gpu/drm/i915/display/intel_display_power.c b/drivers/gpu/drm/i915/display/intel_display_power.c
---- a/drivers/gpu/drm/i915/display/intel_display_power.c	2025-04-27 15:25:09.834101149 +0800
-+++ b/drivers/gpu/drm/i915/display/intel_display_power.c	2025-04-27 15:31:38.759355555 +0800
-@@ -2090,8 +2090,14 @@ __intel_display_power_get_domain(struct drm_i915_private *dev_priv,
- 	if (intel_display_power_grab_async_put_ref(dev_priv, domain))
- 		return;
+ #define for_each_power_domain_well_reverse(__dev_priv, __power_well, __domain_mask) \
+ 	for_each_power_well_reverse(__dev_priv, __power_well)		        \
+-		for_each_if((__power_well)->desc->domains & (__domain_mask))
++		for_each_if((__power_well)->domains & (__domain_mask))
  
--	for_each_power_domain_well(dev_priv, power_well, BIT_ULL(domain))
-+	for_each_power_domain_well(dev_priv, power_well, BIT_ULL(domain)) {
-+		if (domain == POWER_DOMAIN_INIT &&
-+				(dev_priv->quirks & QUIRK_NO_VLV_DISP_PW_DPIO_CMN_BC_INIT) &&
-+				power_well->desc->id == VLV_DISP_PW_DPIO_CMN_BC)
-+			continue;
-+
- 		intel_power_well_get(dev_priv, power_well);
-+	}
+ int intel_power_domains_init(struct drm_i915_private *dev_priv);
+ void intel_power_domains_cleanup(struct drm_i915_private *dev_priv);
+diff --git a/drivers/gpu/drm/i915/display/intel_display_power.c b/drivers/gpu/drm/i915/display/intel_display_power.c
+--- a/drivers/gpu/drm/i915/display/intel_display_power.c
++++ b/drivers/gpu/drm/i915/display/intel_display_power.c
+@@ -8,6 +8,7 @@
  
- 	power_domains->domain_use_count[domain]++;
- }
-@@ -2184,8 +2190,14 @@ __intel_display_power_put_domain(struct drm_i915_private *dev_priv,
+ #include "i915_drv.h"
+ #include "i915_irq.h"
++#include "intel_bios.h"
+ #include "intel_cdclk.h"
+ #include "intel_combo_phy.h"
+ #include "intel_csr.h"
+@@ -530,7 +531,7 @@
+ static int power_well_async_ref_count(struct drm_i915_private *dev_priv,
+ 				      struct i915_power_well *power_well)
+ {
+-	int refs = hweight64(power_well->desc->domains &
++	int refs = hweight64(power_well->domains &
+ 			     async_put_domains_mask(&dev_priv->power_domains));
  
- 	power_domains->domain_use_count[domain]--;
+ 	drm_WARN_ON(&dev_priv->drm, refs > power_well->count);
+@@ -4574,6 +4575,7 @@
+ 		enum i915_power_well_id id = power_well_descs[i].id;
  
--	for_each_power_domain_well_reverse(dev_priv, power_well, BIT_ULL(domain))
-+	for_each_power_domain_well_reverse(dev_priv, power_well, BIT_ULL(domain)) {
-+		if (domain == POWER_DOMAIN_INIT &&
-+				(dev_priv->quirks & QUIRK_NO_VLV_DISP_PW_DPIO_CMN_BC_INIT) &&
-+				power_well->desc->id == VLV_DISP_PW_DPIO_CMN_BC)
-+			continue;
-+
- 		intel_power_well_put(dev_priv, power_well);
-+	}
- }
+ 		power_domains->power_wells[i].desc = &power_well_descs[i];
++		power_domains->power_wells[i].domains = power_well_descs[i].domains;
  
- static void __intel_display_power_put(struct drm_i915_private *dev_priv,
-diff --git a/drivers/gpu/drm/i915/display/intel_quirks.c b/drivers/gpu/drm/i915/display/intel_quirks.c
---- a/drivers/gpu/drm/i915/display/intel_quirks.c
-+++ b/drivers/gpu/drm/i915/display/intel_quirks.c
-@@ -59,6 +59,13 @@ static void quirk_no_pps_backlight_power_hook(struct drm_i915_private *i915)
- 	drm_info(&i915->drm, "Applying no pps backlight power quirk\n");
+ 		if (id == DISP_PW_ID_NONE)
+ 			continue;
+@@ -5463,6 +5465,48 @@
+ 	/* Defer application of initial phy_control to enabling the powerwell */
  }
  
-+/* The Xiaomi Mi Pad 2 CHT tablet hangs on enabling the dpio-common-bc well */
-+static void quirk_no_vlv_disp_pw_dpio_cmn_bc_init(struct drm_i915_private *i915)
++static bool chv_phy_has_port(struct drm_i915_private *i915, enum dpio_phy phy)
 +{
-+	i915->quirks |= QUIRK_NO_VLV_DISP_PW_DPIO_CMN_BC_INIT;
-+	drm_info(&i915->drm, "Applying no dpio-common-bc powerwell init quirk\n");
++	if (phy == DPIO_PHY0)
++		return intel_bios_is_port_present(i915, PORT_B) ||
++		       intel_bios_is_port_present(i915, PORT_C);
++
++	return intel_bios_is_port_present(i915, PORT_D);
 +}
 +
- struct intel_quirk {
- 	int device;
- 	int subsystem_vendor;
-@@ -203,5 +210,8 @@ static struct intel_quirk intel_quirks[] = {
- 	{ 0x3185, 0x1849, 0x2212, quirk_increase_ddi_disabled_time },
- 	{ 0x3184, 0x1849, 0x2212, quirk_increase_ddi_disabled_time },
++/*
++ * The INIT domain holds every power well so that whatever the firmware left on
++ * stays on until its state is read out. A PHY common lane that the firmware
++ * left off and that no port of the VBT uses has nothing to read out: it gets
++ * powered when a port asks for it, as at any other time. Powering it at init
++ * hangs the P-Unit on boards without a supply for that PHY (drm/i915 #4385).
++ */
++static void chv_drop_unused_phy_init_domains(struct drm_i915_private *i915)
++{
++	static const struct {
++		enum i915_power_well_id id;
++		enum dpio_phy phy;
++	} phys[] = {
++		{ VLV_DISP_PW_DPIO_CMN_BC, DPIO_PHY0 },
++		{ CHV_DISP_PW_DPIO_CMN_D, DPIO_PHY1 },
++	};
++	int i;
 +
-+	/* Xiaomi Mi Pad 2 */
-+	{ 0x22b0, 0x1d72, 0x1502, quirk_no_vlv_disp_pw_dpio_cmn_bc_init },
- };
++	for (i = 0; i < ARRAY_SIZE(phys); i++) {
++		struct i915_power_well *power_well =
++			lookup_power_well(i915, phys[i].id);
++
++		if (chv_phy_has_port(i915, phys[i].phy) ||
++		    power_well->desc->ops->is_enabled(i915, power_well))
++			continue;
++
++		power_well->domains &= ~BIT_ULL(POWER_DOMAIN_INIT);
++		drm_info(&i915->drm,
++			 "%s: no port uses PHY%d, not powered for init\n",
++			 power_well->desc->name, phys[i].phy);
++	}
++}
++
+ static void vlv_cmnlane_wa(struct drm_i915_private *dev_priv)
+ {
+ 	struct i915_power_well *cmn =
+@@ -5557,6 +5601,8 @@
+ 	} else if (IS_CHERRYVIEW(i915)) {
+ 		mutex_lock(&power_domains->lock);
+ 		chv_phy_control_init(i915);
++		if (!resume)
++			chv_drop_unused_phy_init_domains(i915);
+ 		mutex_unlock(&power_domains->lock);
+ 		assert_isp_power_gated(i915);
+ 	} else if (IS_VALLEYVIEW(i915)) {
+@@ -5752,7 +5798,7 @@
+ 		drm_dbg(&i915->drm, "%-25s %d\n",
+ 			power_well->desc->name, power_well->count);
  
- void intel_init_quirks(struct drm_i915_private *i915)
-diff --git a/drivers/gpu/drm/i915/i915_drv.h b/drivers/gpu/drm/i915/i915_drv.h
-index 005b1ce..b907b49 100755
---- a/drivers/gpu/drm/i915/i915_drv.h
-+++ b/drivers/gpu/drm/i915/i915_drv.h
-@@ -524,6 +524,7 @@ struct i915_drrs {
- #define QUIRK_PIN_SWIZZLED_PAGES (1<<5)
- #define QUIRK_INCREASE_T12_DELAY (1<<6)
- #define QUIRK_INCREASE_DDI_DISABLED_TIME (1<<7)
-+#define QUIRK_NO_VLV_DISP_PW_DPIO_CMN_BC_INIT (1<<8)
+-		for_each_power_domain(domain, power_well->desc->domains)
++		for_each_power_domain(domain, power_well->domains)
+ 			drm_dbg(&i915->drm, "  %-23s %d\n",
+ 				intel_display_power_domain_str(domain),
+ 				power_domains->domain_use_count[domain]);
+@@ -5794,7 +5840,7 @@
+ 				power_well->count, enabled);
  
- struct intel_fbdev;
- struct intel_fbc_work;
+ 		domains_count = 0;
+-		for_each_power_domain(domain, power_well->desc->domains)
++		for_each_power_domain(domain, power_well->domains)
+ 			domains_count += power_domains->domain_use_count[domain];
+ 
+ 		if (power_well->count != domains_count) {
+diff --git a/drivers/gpu/drm/i915/display/intel_display_debugfs.c b/drivers/gpu/drm/i915/display/intel_display_debugfs.c
+--- a/drivers/gpu/drm/i915/display/intel_display_debugfs.c
++++ b/drivers/gpu/drm/i915/display/intel_display_debugfs.c
+@@ -483,7 +483,7 @@
+ 		seq_printf(m, "%-25s %d\n", power_well->desc->name,
+ 			   power_well->count);
+ 
+-		for_each_power_domain(power_domain, power_well->desc->domains)
++		for_each_power_domain(power_domain, power_well->domains)
+ 			seq_printf(m, "  %-23s %d\n",
+ 				 intel_display_power_domain_str(power_domain),
+ 				 power_domains->domain_use_count[power_domain]);
 diff --git a/drivers/gpu/drm/i915/display/vlv_dsi.c b/drivers/gpu/drm/i915/display/vlv_dsi.c
 --- a/drivers/gpu/drm/i915/display/vlv_dsi.c
 +++ b/drivers/gpu/drm/i915/display/vlv_dsi.c
-@@ -1262,7 +1262,9 @@ static void intel_dsi_get_config(struct intel_encoder *encoder,
+@@ -1238,7 +1238,9 @@
  				 struct intel_crtc_state *pipe_config)
  {
  	struct drm_i915_private *dev_priv = to_i915(encoder->base.dev);
@@ -105,7 +152,7 @@ diff --git a/drivers/gpu/drm/i915/display/vlv_dsi.c b/drivers/gpu/drm/i915/displ
  	drm_dbg_kms(&dev_priv->drm, "\n");
  
  	pipe_config->output_types |= BIT(INTEL_OUTPUT_DSI);
-@@ -1274,6 +1276,9 @@ static void intel_dsi_get_config(struct intel_encoder *encoder,
+@@ -1250,6 +1252,9 @@
  		pclk = vlv_dsi_get_pclk(encoder, pipe_config);
  	}
  
